@@ -2,7 +2,16 @@
    each tool's sources by tools/ci/make_sdk.sh when it cross-builds them for Windows */
 #ifndef MINGW_COMPAT_H
 #define MINGW_COMPAT_H
+/* mingw's own C99 printf, so %zu/%zd print right at run time (msvcrt's knows no %z; this must come before any system
+   header) */
+#ifndef __USE_MINGW_ANSI_STDIO
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
 #ifdef __MINGW32__
+/* mingw-w64 13 (Ubuntu 26.04) declares fprintf with no format attribute, so GCC still checks it against msvcrt's rules
+   and -Wall -Werror stops on every %zu; a pragma wins over the Makefile's flags, which come after ours */
+#pragma GCC diagnostic ignored "-Wformat"
+#pragma GCC diagnostic ignored "-Wformat-extra-args"
 #include <stdlib.h>
 #include <string.h>
 
