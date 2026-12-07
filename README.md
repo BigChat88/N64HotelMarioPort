@@ -14,7 +14,6 @@ the music and the levels all come from the disc image you supply, on your own ma
   on real hardware or the equivalent option in your emulator. The game won't boot without one.
 * A flashcart that takes **64 MB ROMs** on real hardware. Saves (saved games and high scores) go to the cartridge's
   EEPROM 16K, already set in the ROM header.
-* Tested in the [ares](https://ares-emu.net/) emulator (v148). Not tested on real hardware yet.
 
 ## The disc image you need
 
@@ -75,22 +74,6 @@ The CD-i used a pointer (a thumbpad or mouse) with two buttons, so the N64 contr
 | B | Button 2 |
 | START + Z | Show or hide the status line (pictures per second) |
 
-## Status
-
-* Working in ares: the Philips logo, the intro video, the title menu and Stage 1 at full game speed, with music.
-* The later stages have not been played through on the N64 yet.
-* The music is stored in a compact mono form (12.6 kHz) so the whole game fits in 64 MB. It is a little duller than
-  the disc's 37.8 kHz stereo.
-
-## How it works
-
-| Part | Where |
-|---|---|
-| The game's program, recompiled 68000 -> C | `tools/recomp.py` -> `build/recomp` (from your disc) |
-| OS-9 and CD-RTOS (the CD-i's system), the interpreter for code the disc streams in | `port/os9.c`, `port/cdrtos.c`, `port/interp.c` (Musashi) |
-| The CD-i video chip on the RDP: CLUT, run-length and DYUV planes, colour keys, fades | `port/n64/display_n64.c` (with `port/display.c`) |
-| CD-i ADPCM audio, resampled for the N64's audio interface | `port/n64/audio_n64.c`, `port/n64/xa_codec.c` |
-| The disc's files in the cartridge, the saves in the EEPROM | `port/n64/discpak.c`, `port/n64/window_n64.c` |
 
 ## Building from source
 
@@ -120,11 +103,6 @@ Test options of `port/n64/Makefile` (`make -f port/n64/Makefile N64_SHOTS=20,40`
 
 `tools/n64/ares_run.ps1 -Seconds 40` runs `build/n64/HotelMario.z64` in ares and prints the port's log.
 
-## Versions
-
-`VERSION` holds the version. Every push to `main` builds the bundle and publishes it as the Release `v<VERSION>`
-(`.github/workflows/release.yml`); pull requests build it as a check.
-
 ## Credits
 
 * [HotelMario-Decomp](https://github.com/antonretro/HotelMario-Decomp) by antonretro: the static recompiler, the
@@ -135,7 +113,16 @@ Test options of `port/n64/Makefile` (`make -f port/n64/Makefile N64_SHOTS=20,40`
 
 ## License
 
-Not decided yet. The upstream project does not state a license.
+The N64 port's own code (`port/n64/`, `tools/pack_rom.py`, `tools/ci/`, `tools/n64/`, `tools/build_n64.py`, the
+build scripts and the workflow) is under the MIT License (see [LICENSE](LICENSE)).
+
+The runtime and tools that come from [HotelMario-Decomp](https://github.com/antonretro/HotelMario-Decomp)
+(`port/*.c`, `port/*.h`, `port/release/`, `tools/recomp.py`, `tools/cdi_fs.py`, `tools/stb.py`, `tools/build_port.py`)
+belong to their author, who has not stated a license yet; they are not covered by this project's license.
+
+[libdragon](https://github.com/n64brew/libdragon) is under the Unlicense and
+[Musashi](https://github.com/kstenerud/Musashi) under the MIT License. Hotel Mario is property of Nintendo and Philips
+and is not included.
 
 ## AI Note
 
