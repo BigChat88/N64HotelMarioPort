@@ -1,0 +1,36 @@
+# --- copyrighted game data: never commit ---
+# Bring your own Hotel Mario (Europe) disc image; see README.md.
+gamedata/*
+!gamedata/.gitkeep
+*.bin
+*.cue
+*.chd
+
+# --- build output (the recompiled game, the packed files, the ROM: all made from YOUR disc) ---
+build/
+output/
+*.z64
+*.v64
+*.o
+
+# --- the CI-built SDK (libdragon + host tools), shipped in each Release ---
+sdk/
+
+# --- emulator save files (ares writes them next to the ROM) ---
+*.eeprom
+*.sra
+*.mpk
+
+# --- the PC test runtime: its options file, saves and SDL2 (tools/ext/SDL2-*) ---
+hotel_settings.ini
+saves/
+tools/ext/SDL2-*/
+
+# --- python cache, editors ---
+__pycache__/
+*.pyc
+.claude/
+.vscode/
+
+# --- CI staging ---
+stage/

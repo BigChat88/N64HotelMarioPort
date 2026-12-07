@@ -1,0 +1,6 @@
+[submodule "tools/ext/Musashi"]
+	path = tools/ext/Musashi
+	url = https://github.com/kstenerud/Musashi.git
+[submodule "libdragon"]
+	path = libdragon
+	url = https://github.com/n64brew/libdragon.git

@@ -1,0 +1,100 @@
+name: release
+
+# Every pull request builds the SDK as a check. A push to main (a direct commit or a merged pull request) also
+# publishes a GitHub Release named after VERSION, whose asset is a self-contained "everything you need to build the
+# ROM" archive: the sources, libdragon built for the N64 and its host tools for Windows and Linux (sdk/). Drop in your
+# own Hotel Mario disc image, then run build.cmd / build.sh -- no Docker, no make.
+#
+# Nothing from the game is built here: the recompiled program and the game's files can only come from the user's own
+# disc, on their own machine (tools/pack_rom.py).
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TOOLCHAIN_DEB: https://github.com/DragonMinded/libdragon/releases/download/toolchain-continuous-prerelease/gcc-toolchain-mips64-x86_64.deb
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends make gcc g++ gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            zip rsync wget ca-certificates
+
+      - name: Install the libdragon toolchain (the same one build.cmd downloads)
+        run: |
+          wget -q -O /tmp/toolchain.deb "$TOOLCHAIN_DEB"
+          sudo apt-get install -y /tmp/toolchain.deb
+          /opt/libdragon/bin/mips64-elf-gcc --version | head -1
+
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Version
+        id: ver
+        run: |
+          VER="$(tr -d ' \r\n' < VERSION)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER"    >> "$GITHUB_OUTPUT"
+
+      - name: Build the SDK (libdragon, host tools, Musashi tables)
+        run: N64_INST=/opt/libdragon bash tools/ci/make_sdk.sh sdk
+
+      - name: Check the build script
+        run: python3 -m py_compile tools/pack_rom.py tools/build_n64.py tools/recomp.py tools/cdi_fs.py tools/stb.py
+
+      - name: Stage the bundle
+        id: stage
+        run: |
+          set -eu
+          NAME="N64HotelMarioPort-${{ steps.ver.outputs.version }}"
+          DEST="stage/$NAME"
+          mkdir -p "$DEST"
+          # exactly the tracked source, Musashi included (the git-ignored game data is excluded by definition);
+          # libdragon's sources stay out: sdk/ has it built
+          git ls-files --recurse-submodules -z | grep -zv '^libdragon/' | rsync -a --files-from=- --from0 ./ "$DEST/"
+          # what CI built: the SDK, and Musashi's generated opcode tables
+          cp -r sdk "$DEST/sdk"
+          cp tools/ext/Musashi/m68kops.c tools/ext/Musashi/m68kops.h "$DEST/tools/ext/Musashi/"
+          chmod +x "$DEST/build.sh" "$DEST"/sdk/bin/linux/*
+          {
+            echo "N64HotelMarioPort ${{ steps.ver.outputs.version }}"
+            echo "commit:  ${GITHUB_SHA}"
+            echo "ref:     ${GITHUB_REF}"
+            echo "run:     ${GITHUB_RUN_NUMBER}"
+            echo "built:   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            cat sdk/TOOLCHAIN.txt
+          } > "$DEST/BUILD_INFO.txt"
+          ( cd stage && zip -qr "../$NAME.zip" "$NAME" )
+          ls -l "$NAME.zip"
+          echo "asset=$NAME.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.asset }}
+          path: ${{ steps.stage.outputs.asset }}
+          retention-days: 14
+
+      - name: Publish release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: N64HotelMarioPort ${{ steps.ver.outputs.version }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: ${{ steps.stage.outputs.asset }}
