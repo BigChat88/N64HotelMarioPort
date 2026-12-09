@@ -16,6 +16,8 @@ static int predict(const XaHist *h, int f) { return (h->h0 * K0[f] + h->h1 * K1[
 /* The player's own formula: ((t << 12) >> shift) + prediction, written as a multiply for negative t */
 static int reconstruct(int t, int shift, int pred) { return clamp16(((t * 4096) >> shift) + pred); }
 
+unsigned long xa_clipped;      /* samples the decoder had to clamp (the speed report shows them) */
+
 int xa_decode_sector(const uint8_t *p, int stereo, XaHist hist[2], int16_t *out)
 {
     int g, k, j, n = 0;
@@ -28,6 +30,7 @@ int xa_decode_sector(const uint8_t *p, int stereo, XaHist hist[2], int16_t *out)
             for (j = 0; j < XA_UNIT; j++) {
                 int nib = (grp[16 + j * 4 + (k >> 1)] >> ((k & 1) ? 4 : 0)) & 0x0F;
                 int s = reconstruct(nib & 8 ? nib - 16 : nib, shift, predict(h, filt));
+                if (s == 32767 || s == -32768) xa_clipped++;
                 h->h1 = h->h0;
                 h->h0 = s;
                 units[k][j] = (int16_t)s;
@@ -127,10 +130,35 @@ void xa_compact_encode(const int16_t *in, XaHist *h, uint8_t *out)
     }
 }
 
-void xa_compact_expand(const uint8_t *in, XaExpand *st, uint8_t *sector)
+void xa_decode_right(const uint8_t *p, XaHist *h, int16_t *out)
 {
-    int16_t mono[XA_COMPACT_SAMPLES], wide[XA_STEREO_FRAMES];
-    int u, j, g, b;
+    int g, b, j, n = 0;
+    for (g = 0; g < XA_GROUPS; g++) {
+        const uint8_t *grp = p + g * XA_GROUP_BYTES;
+        for (b = 0; b < 4; b++) {
+            int k = 2 * b + 1, shift = grp[4 + k] & 0x0F, filt = (grp[4 + k] >> 4) & 3;
+            if (!grp[4 + k] && !h->h0 && !h->h1) {   /* silent and nothing to carry on: the usual case */
+                int any = 0;
+                for (j = 0; j < XA_UNIT; j++) any |= grp[16 + j * 4 + b] & 0xF0;
+                if (!any) { memset(out + n, 0, XA_UNIT * sizeof *out); n += XA_UNIT; continue; }
+            }
+            for (j = 0; j < XA_UNIT; j++) {
+                int nib = grp[16 + j * 4 + b] >> 4;
+                int s = reconstruct(nib & 8 ? nib - 16 : nib, shift, predict(h, filt));
+                if (s == 32767 || s == -32768) xa_clipped++;
+                h->h1 = h->h0;
+                h->h0 = s;
+                out[n++] = (int16_t)s;
+            }
+        }
+    }
+}
+
+/* compact units -> 12.6 kHz -> 37.8 kHz, linear */
+static void compact_to_wide(const uint8_t *in, XaExpand *st, int16_t *wide)
+{
+    int16_t mono[XA_COMPACT_SAMPLES];
+    int u, j;
     for (u = 0; u < XA_COMPACT_UNITS; u++) {
         const uint8_t *o = in + u * 15;
         int shift = o[0] & 0x0F, f = (o[0] >> 4) & 3;
@@ -142,21 +170,53 @@ void xa_compact_expand(const uint8_t *in, XaExpand *st, uint8_t *sector)
             mono[u * XA_UNIT + j] = (int16_t)s;
         }
     }
-    for (j = 0; j < XA_COMPACT_SAMPLES; j++) {             /* 12.6 -> 37.8 kHz, linear */
+    for (j = 0; j < XA_COMPACT_SAMPLES; j++) {
         int a = st->last, d = mono[j] - a;
         wide[3 * j] = (int16_t)(a + d / 3);
         wide[3 * j + 1] = (int16_t)(a + 2 * d / 3);
         wide[3 * j + 2] = mono[j];
         st->last = mono[j];
     }
-    /* A stereo group is 4 blocks of 28 frames; unit 2b is the left of block b and 2b+1 the right, the same here */
+}
+
+void xa_compact_music(const uint8_t *in, XaExpand *st, int16_t *music, uint8_t *sector)
+{
+    int g, b;
+    compact_to_wide(in, st, music);
+    for (g = 0; g < XA_GROUPS; g++) {
+        uint8_t *grp = sector + g * XA_GROUP_BYTES;
+        memset(grp, 0, XA_GROUP_BYTES);
+        for (b = 0; b < 4; b++) grp[4 + 2 * b] = XA_MUSIC_MARK;
+        memcpy(grp, grp + 4, 4);                /* the parameters are stored twice: 0-3 = 4-7, 12-15 = 8-11 */
+        memcpy(grp + 12, grp + 8, 4);
+    }
+}
+
+int xa_music_marked(const uint8_t *sector)
+{
+    int g, b;
+    for (g = 0; g < XA_GROUPS; g++)
+        for (b = 0; b < 4; b++)
+            if (sector[g * XA_GROUP_BYTES + 4 + 2 * b] != XA_MUSIC_MARK) return 0;
+    return 1;
+}
+
+void xa_compact_expand(const uint8_t *in, XaExpand *st, uint8_t *sector)
+{
+    int16_t wide[XA_STEREO_FRAMES];
+    int j, g, b;
+    compact_to_wide(in, st, wide);
+    /* A stereo group is 4 blocks of 28 frames; unit 2b is the left of block b and 2b+1 the right. The music goes
+       left and the right stays silent (parameter 0, nibbles 0), as on the disc: the game ORs its sound effects into
+       the right units (cd_mix), which only works over silence, and the player sends both sides to both speakers */
     for (g = 0; g < XA_GROUPS; g++) {
         uint8_t *grp = sector + g * XA_GROUP_BYTES;
         for (b = 0; b < 4; b++) {
             uint8_t nib[XA_UNIT];
             int param = encode_unit_fast(wide + (g * 4 + b) * XA_UNIT, &st->enc, nib);
-            grp[4 + 2 * b] = grp[5 + 2 * b] = (uint8_t)param;
-            for (j = 0; j < XA_UNIT; j++) grp[16 + j * 4 + b] = (uint8_t)(nib[j] | nib[j] << 4);
+            grp[4 + 2 * b] = (uint8_t)param;
+            grp[5 + 2 * b] = 0;
+            for (j = 0; j < XA_UNIT; j++) grp[16 + j * 4 + b] = nib[j];
         }
         memcpy(grp, grp + 4, 4);                /* the parameters are stored twice: 0-3 = 4-7, 12-15 = 8-11 */
         memcpy(grp + 12, grp + 8, 4);

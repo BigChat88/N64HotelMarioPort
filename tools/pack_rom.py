@@ -203,7 +203,7 @@ def sources():
     runtime = [f for f in sorted(glob.glob("port/*.c"))
                if os.path.basename(f) not in ("window.c", "audio.c", "gamefiles.c", "display.c")]
     runtime += ["port/n64/" + f for f in ("window_n64.c", "audio_n64.c", "display_n64.c", "discpak.c",
-                                          "inflate.c", "xa_codec.c")]
+                                          "inflate.c", "xa_codec.c", "intro_n64.c")]
     musashi_src = ["tools/ext/Musashi/m68kcpu.c", "tools/ext/Musashi/m68kops.c",
                    "tools/ext/Musashi/softfloat/softfloat.c"]
     return [(f, ["-Os", "-include", "port/n64/n64_recomp.h"]) for f in recomp] + \

@@ -274,7 +274,14 @@ static void feed_sector(void)
                         "(pcl %x, list %x, pcb %x)\n", play.sector - 1, ch, buf, at, pcl, list, pcb);
             buf = 0;
         }
-        if (buf) { memcpy(RAM + ((buf + at) & RAM_MASK), s + 24, size); RAM_TOUCHED(buf + at, size); }
+        if (buf && base == 0xFE00) soundmap_before_fill(buf + at);   /* a sector waiting there plays first */
+        if (buf) {
+            memcpy(RAM + ((buf + at) & RAM_MASK), s + 24, size);
+            RAM_TOUCHED(buf + at, size);
+#ifdef DISC_SECTOR_COPIED
+            DISC_SECTOR_COPIED(s + 24, RAM + ((buf + at) & RAM_MASK));
+#endif
+        }
         set_fill_offset(pcl, at + size);
         if (buf && (sm & 0x02))                   /* tell the display what format this video data is in */
             display_note_video(buf, at + size, ci & 0x0F);
@@ -298,7 +305,11 @@ static void feed_sector(void)
         end_play_how(END_OF_FILE);
         return;
     }
-    if (sm & 0x01) {                              /* end of record */
+    /* An end of record counts only on a channel the play selected: the drive skips the other channels' sectors.
+       The stage-clear tune (L1_am.rtf from sector 10513, channel 14) runs to sector 10885, but channel 15's
+       record ends at 10692 in between; counted, it cut the tune after 2.4 of its 5 seconds, and the game went on
+       to its next sound (a door closing). */
+    if ((sm & 0x01) && ((rd32(pcb + 8) >> ch) & 1)) { /* end of record */
         /* The drive counts the PCB's "records to play" down itself before signalling; handlers rely on
            it (the Philips logo program only starts its fade-out once it reads 0). */
         /* the drive counts PCB_Rec down; when the requested records are done the play finishes */

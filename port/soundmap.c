@@ -28,6 +28,8 @@ static struct {
     int sectors, pos;             /* size in sectors, sector playing next */
     clock_t next;                 /* when the next sector is due */
     int fresh;                    /* new data was streamed in since that sector last played */
+    int pending;                  /* a streamed sector waits to be played (the game mixes its effects in first) */
+    clock_t filled_at;            /* when that sector came in */
 } maps[NMAPS];
 
 /* Level B/C, mono/stereo -> the coding byte audio_sector() takes (bit 0 stereo, bit 2 18.9 kHz) */
@@ -52,7 +54,11 @@ static clock_t sector_time(int type)
 static void play_sector(int i)
 {
     if (!maps[i].sectors) return;
-    audio_sector(RAM + ((maps[i].data + (uint32_t)maps[i].pos * 18 * GROUP) & RAM_MASK), coding_of(maps[i].type));
+    maps[i].pending = 0;
+    /* AUDIO_MAP: in a sound map the right channel carries the game's effects (cd_mix ORs them into the right
+       sound units, over the music's silent right side), and sc_atten routes both channels to both speakers */
+    audio_sector(RAM + ((maps[i].data + (uint32_t)maps[i].pos * 18 * GROUP) & RAM_MASK),
+                 coding_of(maps[i].type) | AUDIO_MAP);
     maps[i].pos++;
     maps[i].fresh = 0;
     wr32(maps[i].desc + 0x12, maps[i].data + (uint32_t)maps[i].pos * 18 * GROUP);
@@ -112,6 +118,7 @@ int soundmap_setstt(uint32_t fn)
         maps[i].statblk = cpu.a[0];
         maps[i].next = game_clock();
         maps[i].fresh = 1;
+        maps[i].pending = 0;
         wr32(maps[i].desc + 0x16, maps[i].statblk);
         wr32(maps[i].desc + 0x12, maps[i].data);
         if (maps[i].statblk) wr16(maps[i].statblk, 0);           /* asy_stat: running */
@@ -136,7 +143,13 @@ int soundmap_setstt(uint32_t fn)
                            (int)(cpu.d[5] & 0xFFFF), (int16_t)cpu.d[6]);
         return 1;
     }
-    if (fn == 0x3d) return 1;                       /* sc_atten: the game sets full volume (0) */
+    if (fn == 0x3d) {
+        /* sc_atten: d4 = the mixer's four paths (left/right to left/right), 0 = full volume. The game opens all
+           four (00000001, then 03000000): both channels reach both speakers, which audio_sector does for sound
+           maps (AUDIO_MAP) */
+        if (trace) fprintf(stderr, "  [snd] sc_atten %08x\n", (unsigned)cpu.d[4]);
+        return 1;
+    }
     return 0;
 }
 
@@ -151,8 +164,10 @@ int soundmap_getstt(uint32_t fn)
     return (cpu.d[2] & 0xFFFF) == 1;                /* sm_stat: nothing to report */
 }
 
-/* The disc just streamed a sector into memory at buf (and the game's callback has run: cd_mix mixed in the
-   sound effects). If that's a playing map, play it now: the stream sets the pace, a sector per 53 ms. */
+/* The disc just streamed a sector into memory at buf. It doesn't play yet: the game mixes its sound effects into
+   it afterwards (cd_mix, called from its main loop, not from the signal), so it plays when the next sector is about
+   to overwrite it (soundmap_before_fill), or after a sector's time if none comes. Played at once, the effects fell
+   on a sector already heard and were lost - or, when the map looped, heard over the wrong music. */
 void soundmap_filled(uint32_t buf)
 {
     int i;
@@ -160,21 +175,42 @@ void soundmap_filled(uint32_t buf)
         if (maps[i].used && buf >= maps[i].data && buf < maps[i].data + maps[i].size) {
             maps[i].fresh = 1;
             if (maps[i].playing) {
+                if (maps[i].pending) play_sector(i);   /* (a map of several sectors: the one before goes first) */
                 maps[i].pos = (int)((buf - maps[i].data) / (18 * GROUP));
-                play_sector(i);
-                maps[i].next = game_clock() + sector_time(maps[i].type);
+                maps[i].pending = 1;
+                maps[i].filled_at = game_clock();
+                maps[i].next = maps[i].filled_at + sector_time(maps[i].type);
             }
         }
 }
 
-/* Called often: a playing map with no new data keeps looping what it holds, like the audio processor. */
+/* The disc is about to write a sector at buf: a sector still waiting there plays now, with its effects */
+void soundmap_before_fill(uint32_t buf)
+{
+    int i;
+    for (i = 0; i < NMAPS; i++)
+        if (maps[i].used && maps[i].pending && buf >= maps[i].data && buf < maps[i].data + maps[i].size) {
+            play_sector(i);
+            maps[i].next = game_clock() + sector_time(maps[i].type);
+        }
+}
+
+/* Called often: a waiting sector plays if the stream is late, and a playing map with no new data keeps looping
+   what it holds, like the audio processor. */
 void soundmap_poll(void)
 {
     int i;
     clock_t now = game_clock();
-    for (i = 0; i < NMAPS; i++)
-        if (maps[i].used && maps[i].playing && now >= maps[i].next + sector_time(maps[i].type) / 2) {
+    for (i = 0; i < NMAPS; i++) {
+        if (!maps[i].used || !maps[i].playing) continue;
+        if (maps[i].pending) {
+            if (now >= maps[i].filled_at + sector_time(maps[i].type)) {
+                play_sector(i);
+                maps[i].next = now + sector_time(maps[i].type);
+            }
+        } else if (now >= maps[i].next + sector_time(maps[i].type) / 2) {
             play_sector(i);
             maps[i].next = now + sector_time(maps[i].type);
         }
+    }
 }

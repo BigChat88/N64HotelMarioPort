@@ -5,8 +5,9 @@
  * The N64 cartridge holds 64 MB; the disc's music is 188 MB of 37.8 kHz stereo ADPCM. The game copies that music
  * into its sound map and mixes its sound effects into the ADPCM itself (cd_mix), so what reaches memory must stay a
  * real Level B stereo sector. The packer therefore stores each such sector "compact": mono, 12.6 kHz, 24 units of
- * 28 samples (360 bytes, a sixth), and the N64 expands it back into a valid 2304-byte stereo sector as it reads it:
- * decode, triple the rate, encode again, the same units on both sides.
+ * 28 samples (360 bytes, a sixth), and the N64 decodes it as it reads it (triple rate) into the music's samples, which
+ * the player takes as they are, and a valid 2304-byte stereo sector for the game: its left units marked silent, its
+ * right ones silent, as on the disc, for the game's effects (xa_compact_music).
  */
 #ifndef XA_CODEC_H
 #define XA_CODEC_H
@@ -43,7 +44,19 @@ int xa_encode_unit(const int16_t *in, XaHist *h, uint8_t *nibbles);
 /* Packer: 672 mono samples at 12.6 kHz -> 360 compact bytes */
 void xa_compact_encode(const int16_t *in, XaHist *h, uint8_t *out);
 
-/* N64: 360 compact bytes -> a 2304-byte Level B stereo sector (left = right) */
+/* 360 compact bytes -> a 2304-byte Level B stereo sector (the music left, the right silent). The N64 used this until
+   it cost a stage 15% of the CPU (encoding again what the player decodes at once); tools/n64/xa_test.c checks it. */
 void xa_compact_expand(const uint8_t *in, XaExpand *st, uint8_t *sector);
+
+/* N64: 360 compact bytes -> the music itself (2016 samples at 37.8 kHz) and a Level B stereo sector that is silent,
+   its left units marked with the parameter XA_MUSIC_MARK. That sector is what the game gets (it ORs its effects
+   into the right units, cd_mix), and the player takes the music from the samples instead of the left units, as long
+   as the marks are there (audio_n64.c). */
+#define XA_MUSIC_MARK 0x0C          /* filter 0, shift 12: decodes to silence like 0, which the game's own data uses */
+void xa_compact_music(const uint8_t *in, XaExpand *st, int16_t *music, uint8_t *sector);
+int xa_music_marked(const uint8_t *sector);
+
+/* Only the right units of a Level B/C stereo sector: 2016 samples */
+void xa_decode_right(const uint8_t *p, XaHist *h, int16_t *out);
 
 #endif

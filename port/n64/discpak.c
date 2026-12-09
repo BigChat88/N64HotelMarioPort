@@ -34,7 +34,10 @@
 #endif
 #define RAW 2352
 #define MAX_OPEN 16
-#define MAX_RTZ 4                  /* real-time files kept ready at once (about 45 KB each) */
+/* Real-time files open at once. The game leaves some open: at a game over intro_sub and the stage's three were, and
+   exit.rtf (the credits) found no room, so the game showed "your disc may be dirty" and stopped. Each file's cache
+   (about 45 KB) is only taken when it is read, and given up when memory runs short. */
+#define MAX_RTZ 8
 
 typedef struct {
     char name[32];
@@ -96,7 +99,12 @@ static Rtz *rtz_open(const char *base)
             if (!rtz[i].f) { victim = &rtz[i]; break; }
             if (!rtz[i].users && (!victim || rtz[i].last_use < victim->last_use)) victim = &rtz[i];
         }
-        if (!victim) return 0;
+        if (!victim) {
+            fprintf(stderr, "  [pak] %s: the %d real-time files kept are all open:", name, MAX_RTZ);
+            for (i = 0; i < MAX_RTZ; i++) fprintf(stderr, " %s", rtz[i].name);
+            fprintf(stderr, "\n");
+            return 0;
+        }
         rtz_free(victim);
         r = victim;
         snprintf(path, sizeof path, DISCPAK_ROOT "%s", name);
@@ -107,8 +115,11 @@ static Rtz *rtz_open(const char *base)
         r->chunk_sectors = be32(h + 8);
         r->chunks = be32(h + 12);
         r->offs = malloc((r->chunks + 1) * 4);
-        r->cache = malloc(r->chunk_sectors * RAW);
-        if (!r->offs || !r->cache || fread(r->offs, 4, r->chunks + 1, r->f) != r->chunks + 1) { rtz_free(r); return 0; }
+        if (!r->offs || fread(r->offs, 4, r->chunks + 1, r->f) != r->chunks + 1) {
+            fprintf(stderr, "  [pak] %s: %s\n", name, r->offs ? "can't read its index" : "out of memory");
+            rtz_free(r);
+            return 0;
+        }
         for (i = 0; i <= (int)r->chunks; i++) r->offs[i] = be32((uint8_t *)&r->offs[i]);   /* no-op on the N64 */
         r->cached = -1;
     }
@@ -136,6 +147,21 @@ static int load_chunk(Rtz *r, uint32_t c)
         if (!(zbuf = malloc(zbuf_size))) { zbuf_size = 0; return 0; }
     }
     if (zsize < 4 || r->offs[c + 1] < r->offs[c]) return 0;
+    while (!r->cache && !(r->cache = malloc(r->chunk_sectors * RAW))) {
+        /* short of memory: take the cache of the file read least recently (it reads its chunk again later) */
+        Rtz *old = 0;
+        int i;
+        for (i = 0; i < MAX_RTZ; i++)
+            if (&rtz[i] != r && rtz[i].cache && (!old || rtz[i].last_use < old->last_use)) old = &rtz[i];
+        if (!old) {
+            fprintf(stderr, "  [pak] %s: out of memory\n", r->name);
+            return 0;
+        }
+        free(old->cache);
+        old->cache = 0;
+        old->cached = -1;
+        memset(old->ex, 0, sizeof old->ex);
+    }
     if (fseek(r->f, (long)r->offs[c], SEEK_SET) || fread(zbuf, 1, zsize, r->f) != zsize) return 0;
     rsize = be32(zbuf);
     if (rsize > recbuf_size) {
@@ -173,11 +199,13 @@ static int load_chunk(Rtz *r, uint32_t c)
 void disc_sector_ready(unsigned char *s)
 {
     uint8_t compact[XA_COMPACT_BYTES];
+    int16_t music[XA_STEREO_FRAMES];
     uint64_t t0;
     if (s[12] != 'Z' || s[14] != 1 || s[13] >= MAX_RTZ) return;
     t0 = PAK_US();
     memcpy(compact, s + 24, sizeof compact);
-    xa_compact_expand(compact, &rtz[s[13]].ex[s[17] & 31], s + 24);
+    xa_compact_music(compact, &rtz[s[13]].ex[s[17] & 31], music, s + 24);
+    audio_music_attach(s + 24, music);
     s[12] = s[13] = s[14] = 0;
     discpak_expanded++;
     discpak_expand_us += (unsigned long)(PAK_US() - t0);
@@ -208,6 +236,7 @@ static FILE *new_file(Rtz *r, const void *mem, uint32_t size)
         if (r) r->users++;
         return (FILE *)d;
     }
+    fprintf(stderr, "  [pak] all %d open files are in use\n", MAX_OPEN);
     return 0;
 }
 

@@ -341,7 +341,7 @@ static void io_open(int create)
             fprintf(stderr, "  [nvr] %s %s (mode %x) -> %s\n", create ? "create" : "open", name, cpu.d[0] & 0xFF,
                     paths[p].f ? "ok" : "not found");
         if (!paths[p].f) {
-            if (trace) fprintf(stderr, "  [os9] open %s failed\n", name);
+            fprintf(stderr, "  [os9] open %s failed\n", name);     /* rare, and the game may stop on it */
             if (!strncmp(name, "/nvr", 4)) nvr_errno_check = 1;
             fail(E_PNNF);
             return;
@@ -816,7 +816,14 @@ void os9_trap(int n, uint32_t code)
                word through the y pointer and the high word through the x pointer. (Swapped, the title menu
                saw y = 383 after centring at (383, 100) and ran the highlight down to DEMO.) */
             cpu.d[1] = ((uint32_t)px << 16) | (uint32_t)py;
-            if (trace && polls < 400) fprintf(stderr, "  [input] pointer read on %s -> buttons %d\n", p->name, buttons);
+            if (trace) {
+                static uint32_t last_from;
+                uint32_t from = rd32(cpu.a[7] + 12);   /* pt_coord saved d1-d2/a0, then its return address */
+                if (polls < 400 || from != last_from)
+                    fprintf(stderr, "  [input] pointer read on %s -> buttons %d (from %x) at %lu ms\n", p->name, buttons,
+                            from, (unsigned long)(clock() * 1000 / CLOCKS_PER_SEC));
+                last_from = from;
+            }
             if (getenv("HM_PTRLOG")) {           /* every change of what the game reads */
                 static int lx = -1, ly = -1, lb = -1;
                 static unsigned reads;

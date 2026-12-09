@@ -15,7 +15,10 @@
 
 Cpu cpu;
 #ifndef GEKKO
-uint8_t RAM[RAM_SIZE];
+/* RAM_MASK + 1, not RAM_SIZE: the N64 and the DS keep 1.25 MB of the CD-i memory, but every access is masked with
+   a power of two (2 MB), so an address past 1.25 MB must land in the array (it reads zeros), not on whatever the
+   linker put after it. RAM_PAD more: the N64 reads a long at the last address in one load (m68k.h) */
+uint8_t RAM[RAM_MASK + 1 + RAM_PAD] __attribute__((aligned(16)));
 #endif
 #if defined(__NDS__) || defined(N64)
 uint8_t program_copy[4];         /* no room for a second copy on the DS, and only crash reports read it */

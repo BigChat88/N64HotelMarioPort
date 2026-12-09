@@ -16,7 +16,7 @@ MUSASHI = tools/ext/Musashi
 RECOMP_SRC  = $(wildcard build/recomp/*.c)
 RUNTIME_SRC = $(filter-out port/window.c port/audio.c port/gamefiles.c port/display.c,$(wildcard port/*.c))
 N64_SRC     = port/n64/window_n64.c port/n64/audio_n64.c port/n64/display_n64.c port/n64/discpak.c \
-              port/n64/inflate.c port/n64/xa_codec.c
+              port/n64/inflate.c port/n64/xa_codec.c port/n64/intro_n64.c
 MUSASHI_SRC = $(MUSASHI)/m68kcpu.c $(MUSASHI)/m68kops.c $(MUSASHI)/softfloat/softfloat.c
 
 RECOMP_OBJ  = $(RECOMP_SRC:%.c=$(BUILD_DIR)/%.o)
@@ -34,19 +34,32 @@ endif
 ifeq ($(N64_CHECK),1)
 COMMON += -DN64_CHECK
 endif
+# N64_PROF='70,130' samples where the CPU is 2000 times a second between those seconds and logs the busiest
+# addresses ([prof] lines; tools/n64/prof_report.py names the functions)
+ifneq ($(N64_PROF),)
+COMMON += -DN64_PROF=$(N64_PROF)
+LDFLAGS += --wrap=memset --wrap=memcmp --wrap=memcpy
+endif
 ifneq ($(N64_SHOTS),)
 COMMON += -DN64_SHOTS=$(N64_SHOTS)
 endif
 ifneq ($(N64_INPUT),)
 COMMON += '-DN64_INPUT="$(N64_INPUT)"'
 endif
+# N64_POKE='ms:addr=value;...' writes words into the CD-i memory at those times; N64_SAVE=080f starts with a save
+ifneq ($(N64_POKE),)
+COMMON += '-DN64_POKE="$(N64_POKE)"'
+endif
+ifneq ($(N64_SAVE),)
+COMMON += -DN64_SAVE=0x$(N64_SAVE)
+endif
 # The test options are recorded: when they change (a test ROM, then a normal one), the N64 files are built again, so a
 # normal ROM never keeps a test option
 .DEFAULT_GOAL := all
 TEST_FLAGS := $(BUILD_DIR)/test_flags.txt
-$(shell mkdir -p $(BUILD_DIR) && echo '$(N64_TRACE)|$(N64_INPUT)|$(N64_SHOTS)|$(N64_CHECK)' > $(TEST_FLAGS).new && \
+$(shell mkdir -p $(BUILD_DIR) && echo '$(N64_TRACE)|$(N64_INPUT)|$(N64_SHOTS)|$(N64_CHECK)|$(N64_PROF)|$(N64_POKE)|$(N64_SAVE)' > $(TEST_FLAGS).new && \
         (cmp -s $(TEST_FLAGS).new $(TEST_FLAGS) || cp $(TEST_FLAGS).new $(TEST_FLAGS)))
-$(N64_SRC:%.c=$(BUILD_DIR)/%.o) $(BUILD_DIR)/port/inputscript.o: $(TEST_FLAGS)
+$(N64_SRC:%.c=$(BUILD_DIR)/%.o) $(BUILD_DIR)/port/inputscript.o $(BUILD_DIR)/port/interp.o: $(TEST_FLAGS)
 
 $(RECOMP_OBJ):  CFLAGS += $(COMMON) -Os -include port/n64/n64_recomp.h
 $(RUNTIME_OBJ): CFLAGS += $(COMMON) -include port/n64/n64_prefix.h

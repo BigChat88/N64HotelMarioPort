@@ -41,6 +41,31 @@ static uint32_t lct[NTAB][LCT_LINES][LCT_COLS];
 static uint8_t tab_plane[NTAB], tab_is_lct[NTAB];
 static int active_fct[2] = { -1, -1 }, active_lct[2] = { -1, -1 };
 static int next_table = 1;
+/* How many columns of each LCT line aren't no-ops (0x10): the stages' tables are almost all no-ops, and the N64
+   skips those lines instead of reading every entry for each picture */
+static uint8_t lct_live[NTAB][LCT_LINES];
+/* Counts the changes to anything drawing follows but memory: the tables, which ones are used, the streamed regions.
+   The N64 shows the last picture again without following the tables when this and the memory read are the same. */
+static unsigned long tables_gen;
+
+static void lct_set(uint32_t t, uint32_t line, uint32_t col, uint32_t v)
+{
+    uint32_t *e = &lct[t][line][col];
+    if (*e != v) tables_gen++;
+    lct_live[t][line] = (uint8_t)(lct_live[t][line] + ((v >> 24) != 0x10) - ((*e >> 24) != 0x10));
+    *e = v;
+}
+
+static void lct_count_all(void)
+{
+    int t, l, c;
+    for (t = 0; t < NTAB; t++)
+        for (l = 0; l < LCT_LINES; l++) {
+            int n = 0;
+            for (c = 0; c < LCT_COLS; c++) n += (lct[t][l][c] >> 24) != 0x10;
+            lct_live[t][l] = (uint8_t)n;
+        }
+}
 
 static struct {
     uint32_t line_addr[2];      /* address of the current line of plane A, B */
@@ -102,12 +127,14 @@ void display_restore_tables(void)
     if (!saved_valid) return;
     memcpy(fct, saved.fct, sizeof fct);
     memcpy(lct, saved.lct, sizeof lct);
+    lct_count_all();
     memcpy(tab_plane, saved.tab_plane, sizeof tab_plane);
     memcpy(tab_is_lct, saved.tab_is_lct, sizeof tab_is_lct);
     memcpy(active_fct, saved.active_fct, sizeof active_fct);
     memcpy(active_lct, saved.active_lct, sizeof active_lct);
     next_table = saved.next_table;
     saved_valid = 0;
+    tables_gen++;
     if (trace) fprintf(stderr, "  [dcp] parent display state restored: FCT %d/%d LCT %d/%d\n",
                        active_fct[0], active_fct[1], active_lct[0], active_lct[1]);
 }
@@ -121,6 +148,7 @@ void display_note_video(uint32_t buf, uint32_t bytes, int fmt)
         me = region_next;
         region_next = (region_next + 1) % NREGION;
     }
+    if (regions[me].start != buf || regions[me].len != bytes || regions[me].fmt != fmt) tables_gen++;
     regions[me].start = buf;
     regions[me].len = bytes;
     regions[me].fmt = fmt;
@@ -237,9 +265,11 @@ void display_setstt(void)
     case 0x06:                                  /* dc_crlct(plane, ...) -> id */
         if (next_table < NTAB) {
             int id = next_table++, plane = (int)(cpu.d[3] & 1), is_lct = (cpu.d[2] & 0xFFFF) == 6;
+            tables_gen++;
             tab_plane[id] = (uint8_t)plane;
             tab_is_lct[id] = (uint8_t)is_lct;
             memset(is_lct ? (void *)lct[id] : (void *)fct[id], 0x10, is_lct ? sizeof lct[id] : sizeof fct[id]);
+            if (is_lct) memset(lct_live[id], 0, sizeof lct_live[id]);
             if (!is_lct) active_fct[plane] = id;
             else if (active_lct[plane] < 0) active_lct[plane] = id;   /* until dc_flnk says otherwise */
             if (trace) fprintf(stderr, "  [dcp] create %s %d for plane %c\n", is_lct ? "LCT" : "FCT", id, 'A' + plane);
@@ -264,6 +294,7 @@ void display_setstt(void)
                     (int16_t)rd16(0x200050 + 0x1c * (int16_t)rd16(0x200050 + 0x596) + 0x7b0), cpu.a[2], cpu.a[6]);
         for (i = 0; i < (cpu.d[5] & 0xFFFF) && t < NTAB; i++)
             if ((cpu.d[4] & 0xFFFF) + i < FCT_SLOTS) {
+                if (fct[t][(cpu.d[4] & 0xFFFF) + i] != rd32(cpu.a[0] + 4 * i)) tables_gen++;
                 fct[t][(cpu.d[4] & 0xFFFF) + i] = rd32(cpu.a[0] + 4 * i);
                 log_write("wrfct", t, (cpu.d[4] & 0xFFFF) + i, rd32(cpu.a[0] + 4 * i));
             }
@@ -291,7 +322,10 @@ void display_setstt(void)
                        ? lct[t][cpu.d[4] & 0xFFFF][cpu.d[5] & 0xFFFF] : 0x10000000;
         break;
     case 0x04:                                  /* dc_wrfi(fct, slot, instruction) */
-        if (t < NTAB && (cpu.d[4] & 0xFFFF) < FCT_SLOTS) fct[t][cpu.d[4] & 0xFFFF] = cpu.d[5];
+        if (t < NTAB && (cpu.d[4] & 0xFFFF) < FCT_SLOTS && fct[t][cpu.d[4] & 0xFFFF] != cpu.d[5]) {
+            fct[t][cpu.d[4] & 0xFFFF] = cpu.d[5];
+            tables_gen++;
+        }
         if (trace && ((cpu.d[5] >> 24) & 0xF8) == 0x78)
             fprintf(stderr, "  [dcp] decoder setting %08x (FCT %u slot %u) at %lu ms\n", cpu.d[5], t, cpu.d[4] & 0xFFFF,
                     (unsigned long)(clock() * 1000 / CLOCKS_PER_SEC));
@@ -304,19 +338,19 @@ void display_setstt(void)
         for (i = 0; i < nl && t < NTAB; i++)
             for (j = 0; j < nc; j++)
                 if (line + i < LCT_LINES && col + j < LCT_COLS) {
-                    lct[t][line + i][col + j] = rd32(cpu.a[0] + 4 * (i * nc + j));
+                    lct_set(t, line + i, col + j, rd32(cpu.a[0] + 4 * (i * nc + j)));
                     log_write("wrlct", t, line + i, rd32(cpu.a[0] + 4 * (i * nc + j)));
                 }
         break;
     }
     case 0x0A:                                  /* dc_wrli(lct, line, col, instruction) */
         if (t < NTAB && (cpu.d[4] & 0xFFFF) < LCT_LINES && (cpu.d[5] & 0xFFFF) < LCT_COLS)
-            lct[t][cpu.d[4] & 0xFFFF][cpu.d[5] & 0xFFFF] = cpu.d[6];
+            lct_set(t, cpu.d[4] & 0xFFFF, cpu.d[5] & 0xFFFF, cpu.d[6]);
         log_write("wrli", t, cpu.d[4] & 0xFFFF, cpu.d[6]);
         break;
     case 0x0C:                                  /* dc_flnk(fct, lct): the LCT the field table uses */
         if (t < NTAB && (cpu.d[4] & 0xFFFF) < NTAB)
-            active_lct[tab_plane[t]] = (int)(cpu.d[4] & 0xFFFF);
+            active_lct[tab_plane[t]] = (int)(cpu.d[4] & 0xFFFF), tables_gen++;
         /* fall through to the trace */
     case 0x0D:                                  /* dc_llnk */
     case 0x0E:                                  /* dc_exec */
@@ -330,6 +364,16 @@ void display_setstt(void)
             fprintf(stderr, "  [dcp] ssig d3=%x d4=%x d5=%x d6=%x at %lu ms\n", cpu.d[3], cpu.d[4], cpu.d[5], cpu.d[6],
                     (unsigned long)(clock() * 1000 / CLOCKS_PER_SEC));
         once_signal = cpu.d[3] & 0xFFFF;
+        break;
+    case 0x12:                                  /* dc_relea(path): cancel the signal dc_ssig asked for */
+        /* When Mario loses a life, after_the_game releases it; left armed, the stage's field handler went on
+           running Mario through the "press button" card, the button that closed the card also took him out of
+           the lift, and the_game then waited for ever for Mario to be placed (no enemies, no score: it hung).
+           Leaving the demo for the menu had the same cause: the demo's Mario kept running behind the menu. */
+        if (trace)
+            fprintf(stderr, "  [dcp] relea (signal %x released) at %lu ms\n", once_signal,
+                    (unsigned long)(clock() * 1000 / CLOCKS_PER_SEC));
+        once_signal = 0;
         break;
     default:                                    /* signals etc.: nothing to draw */
         break;
@@ -675,7 +719,14 @@ int display_frame_due(unsigned *seen, unsigned long *last_ms)
     /* Some original routines update video memory without waiting on line_event.
        Sample those at the selected field rate instead of silently limiting them to 10 FPS. */
     unsigned rate = (unsigned)field_rate();
-    if (*seen != frame_syncs || (now - *last_ms) * rate >= 1000ul) {
+    /* While the game is signalling its frames, the clock only steps in when one is late: at one field period it
+       kept beating the next signal by a little, and each frame was shown twice */
+    static unsigned last_syncs;
+    static unsigned long sync_ms;
+    unsigned long wait = 1000;
+    if (frame_syncs != last_syncs) { last_syncs = frame_syncs; sync_ms = now; }
+    if (now - sync_ms < 200) wait = 2000;
+    if (*seen != frame_syncs || (now - *last_ms) * rate >= wait) {
         *seen = frame_syncs;
         *last_ms = now;
         return 1;

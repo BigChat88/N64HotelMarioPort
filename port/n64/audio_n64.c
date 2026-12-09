@@ -9,8 +9,11 @@
  *   - running dry (the game late with a sector), audio_stop and pause never cut the wave: the last sample fades
  *     to silence over about 2 ms, and sound fades back in the same way.
  *   - 18.9 kHz sectors are doubled with the midpoint between samples, not each sample twice.
- *   - no clipping: nothing is summed here (the game mixes its effects into the ADPCM itself), the decoder clamps,
- *     and the volume only lowers.
+ *   - the stages' sound map holds the music on the left and the game's effects on the right (cd_mix ORs them into
+ *     the right sound units): both go to both speakers, as the game's sc_atten sets the CD-i's mixer, the sum
+ *     bent under full scale by a soft knee (cut hard, it clipped hundreds of samples whenever an effect met loud
+ *     music). A stereo sector with a silent right (the music alone) plays its left on both sides.
+ *   - the decoder clamps, and the volume only lowers.
  */
 #include "n64_libdragon.h"
 #include <string.h>
@@ -24,6 +27,7 @@
 #define MAX_LAG (RING_RATE / 2)
 #define TARGET_LAG (RING_RATE * 15 / 100)
 #define FADE_STEP 4                    /* gain 0..256 in 64 output samples */
+#define KNEE 24576                     /* a sound map's music + effects: above this, compressed into the range */
 
 const char *wav_path;                  /* --wav isn't available on the N64 */
 static int16_t ring[RING * 2];
@@ -37,6 +41,8 @@ static uint32_t step;                  /* ring frames per output sample, 16.16 *
 static uint32_t frac;
 static int gain, last_l, last_r;
 volatile unsigned long audio_frames_out, audio_frames_sound, audio_dry;   /* for the speed report */
+unsigned long mix_clipped;             /* samples clamped where the effects and the music add up */
+unsigned long map_fx_sectors;          /* sound map sectors that carried effects */
 
 static void fill(short *buf, size_t frames)
 {
@@ -89,10 +95,46 @@ static void put(int16_t l, int16_t r)
     wr = w + 1;
 }
 
+/* The stages' music: each compact sector from the cartridge becomes the music's samples and a silent sector for the
+   game (xa_compact_music), instead of being encoded again into ADPCM that this file decodes right away (7.6 ms a
+   sector, 15% of the CPU in a stage, and a loss of quality). The samples are kept by the sector's address: where
+   cdrtos.c read it, then where it copied it in the sound map. The game makes one map of one sector: a few places
+   are plenty. */
+#define MUSIC_SLOTS 4
+static struct { const uint8_t *at; unsigned long age; int16_t pcm[XA_STEREO_FRAMES]; } music[MUSIC_SLOTS];
+static unsigned long music_age;
+
+static int music_find(const uint8_t *at)
+{
+    int i;
+    for (i = 0; i < MUSIC_SLOTS; i++) if (music[i].at == at) return i;
+    return -1;
+}
+
+void audio_music_attach(const unsigned char *sector, const short *pcm)
+{
+    int i = music_find(sector), k;
+    if (i < 0)                                           /* the place used longest ago */
+        for (i = 0, k = 1; k < MUSIC_SLOTS; k++) if (music[k].age < music[i].age) i = k;
+    music[i].at = sector;
+    music[i].age = ++music_age;
+    memcpy(music[i].pcm, pcm, sizeof music[i].pcm);
+}
+
+void audio_music_copied(const unsigned char *from, const unsigned char *to)
+{
+    int i = music_find(from), j = music_find(to);
+    if (j >= 0 && j != i) music[j].at = 0;               /* whatever was there before is gone */
+    if (i >= 0) {
+        music[i].at = to;
+        music[i].age = ++music_age;
+    }
+}
+
 void audio_sector(const uint8_t *payload, int coding)
 {
     static int16_t pcm[XA_SECTOR_BYTES / 128 * 8 * 28];   /* 4032 */
-    int rate = (coding & 0x04) ? 18900 : 37800, ch = (coding & 0x01) ? 2 : 1, n, i;
+    int rate = (coding & 0x04) ? 18900 : 37800, ch = (coding & 0x01) ? 2 : 1, n, i, m;
     sectors_played++;
     if (!started || (coding & 0x30)) return;              /* 8-bit level A is not used by this disc */
     if (rate != cur_rate || ch != cur_ch) {
@@ -101,7 +143,41 @@ void audio_sector(const uint8_t *payload, int coding)
         memset(hist, 0, sizeof hist);
         half_l = half_r = 0;
     }
-    n = xa_decode_sector(payload, ch == 2, hist, pcm);
+    if (ch == 2 && rate == 37800 && (m = music_find(payload)) >= 0 && xa_music_marked(payload)) {
+        /* music from the cartridge: its samples on the left, only the right units (the game's effects) decoded.
+           The marks say the game hasn't put anything else there since. */
+        static int16_t right[XA_STEREO_FRAMES];
+        xa_decode_right(payload, &hist[1], right);
+        for (i = 0; i < XA_STEREO_FRAMES; i++) {
+            pcm[2 * i] = music[m].pcm[i];
+            pcm[2 * i + 1] = right[i];
+        }
+        n = 2 * XA_STEREO_FRAMES;
+    } else {
+        n = xa_decode_sector(payload, ch == 2, hist, pcm);
+    }
+    if (ch == 2) {
+        if (coding & AUDIO_MAP) {
+            /* a sound map: the music on the left, the game's effects on the right, and the game's sc_atten sends
+               both to both speakers. The sum is clamped (it's where the effects meet loud music). */
+            for (i = 1; i < n && !pcm[i]; i += 2) ;
+            if (i < n) map_fx_sectors++;
+            for (i = 0; i < n; i += 2) {
+                int s = pcm[i] + pcm[i + 1];
+                if (s > KNEE || s < -KNEE) {          /* a soft knee: the peaks bent into the range, not cut */
+                    int a = s < 0 ? -s : s;
+                    a = KNEE + (a - KNEE) * (32767 - KNEE) / (65536 - KNEE);
+                    if (a > 32767) { a = 32767; mix_clipped++; }
+                    s = s < 0 ? -a : a;
+                }
+                pcm[i] = pcm[i + 1] = (int16_t)s;
+            }
+        } else {
+            /* left alone (the cartridge's compact music, or the disc's own): both speakers, as sc_atten has it */
+            for (i = 1; i < n && !pcm[i]; i += 2) ;
+            if (i >= n) for (i = 1; i < n; i += 2) pcm[i] = pcm[i - 1];
+        }
+    }
     disable_interrupts();
     if (wr - rd > MAX_LAG) rd = wr - MAX_LAG / 2;          /* far behind (a long stall): drop the oldest */
     enable_interrupts();

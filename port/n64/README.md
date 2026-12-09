@@ -37,6 +37,14 @@ The CD-i used a pointer (thumbstick or mouse) with two buttons, so the N64 contr
 
 Saved games and high scores (the CD-i's NVRAM) are kept in the cartridge's EEPROM.
 
+## Start-up and the end of the game
+
+The cartridge first shows the libdragon logo, then the game's own Philips logo and intro. On the CD-i, the game ends
+after the credits (at a game over without continuing, or at the end) and the player goes back to its own menu. On the
+N64 the cartridge starts again instead, without the two logos, as it does after RESET.
+
+The libdragon logo images come from the N64brew-GameJam2024 repository (Copyright (c) 2024 N64brew, MIT licence).
+
 ## Status
 
 - Working in ares: the Philips logo, the intro video, the title menu and Stage 1 at full game speed, with music.

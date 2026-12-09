@@ -26,7 +26,9 @@ extern void display_n64_messages(int on);
 
 static int ptr_x = PTR_W / 2, ptr_y = PTR_H / 2, ptr_buttons;
 static unsigned long refresh_count;
+static unsigned long idle_us;       /* time the game spent waiting (window_sleep), for the speed report */
 static int eeprom_kind;              /* EEPROM_NONE, EEPROM_4K or EEPROM_16K */
+static int warm_start;               /* started by RESET or by restart_cartridge: no logos */
 
 /* Only crash reports disassemble; the room it takes is better spent */
 unsigned int m68k_disassemble(char *str, unsigned int pc, unsigned int cpu_type)
@@ -37,8 +39,47 @@ unsigned int m68k_disassemble(char *str, unsigned int pc, unsigned int cpu_type)
     return 2;
 }
 
+/* The game ended the way it does on a CD-i, where the player goes back to its own menu (after a game over and the
+   credits): start the cartridge again, as the RESET button would. IPL2 leaves the ROM's boot code (0x40-0xFFF) in
+   the RSP's DMEM and jumps there; this does the same, with the RCP quiet and the boot flags of a warm reset. */
+__attribute__((noreturn)) static void restart_cartridge(void)
+{
+    volatile uint32_t *const sp_status = (uint32_t *)0xA4040010, *const sp_dma_busy = (uint32_t *)0xA4040018;
+    volatile uint32_t *const pi_status = (uint32_t *)0xA4600010, *const si_status = (uint32_t *)0xA4800018;
+    volatile uint32_t *const dmem = (uint32_t *)0xA4000000, *const rom = (uint32_t *)0xB0000000;
+    uint32_t tv = (uint32_t)get_tv_type(), i;
+
+    fprintf(stderr, "the game has ended: starting again\n");
+    disable_interrupts();
+    *(volatile uint32_t *)0xA4500008 = 0;           /* AI: no more sound DMA */
+    *(volatile uint32_t *)0xA4400024 = 0;           /* VI: blank the picture */
+    *sp_status = 0x2;                                /* RSP: halt */
+    while (*sp_dma_busy) {}
+    while (*pi_status & 3) {}
+    while (*si_status & 3) {}
+    *(volatile uint32_t *)0xA430000C = 0x555;       /* MI: mask every RCP interrupt */
+    data_cache_writeback_invalidate_all();
+    for (i = 0x40 / 4; i < 0x1000 / 4; i++) dmem[i] = rom[i];
+    asm volatile(
+        "move $s4, %0\n"                             /* TV type (first: %0 may be any of the others) */
+        "move $s3, $zero\n"                          /* ROM type: cartridge */
+        "li $s5, 1\n"                                /* reset type: warm */
+        "li $s6, 0x3f\n"                             /* CIC seed */
+        "move $s7, $zero\n"
+        "move $t1, $zero\n"                          /* as IPL2 leaves them (boot_trampoline.S reads t3) */
+        "li $t2, 0x40\n"
+        "li $t3, 0xA4000040\n"
+        "li $ra, 0xA4001550\n"
+        "li $sp, 0xA4001FF0\n"
+        "jr $t3\n"
+        "nop\n"
+        :: "r"(tv) : "memory");
+    __builtin_unreachable();
+}
+
 void n64_exit(int code)
 {
+    if (code == 0) restart_cartridge();
     display_n64_messages(1);
     fprintf(stderr, "stopped (%d).\n", code);
     for (;;) {
@@ -108,9 +149,99 @@ static void nvr_save(void)
     fprintf(stderr, "  [nvr] saved: %u of %u blocks written\n", (unsigned)written, (unsigned)(used / 8));
 }
 
+#ifdef N64_PROF
+/* Test ROMs (make N64_PROF='70,130'): where the CPU is, 2000 times a second between those seconds, counted in 64-byte
+   pieces of the program; then the busiest pieces go to the log for tools/n64/prof_report.py. While the interpreter
+   runs (the screens' code modules streamed from the disc), its 68000 address too ([prof68]), and how often each
+   interpreted routine was called. (A static table: the colour lines' 550 KB are allocated after it.) */
+#define PROF_SHIFT 6
+#define PROF_SPAN (2u << 20)
+static uint32_t prof_hits[PROF_SPAN >> PROF_SHIFT];
+static unsigned long prof_total, prof_outside;
+static int prof_state;              /* 0 before, 1 sampling, 2 done */
+static uint32_t prof_68k[0x140000 >> 5];   /* the interpreter's 68000 address, 32 bytes a piece */
+static unsigned long prof_interp;
+extern int interp_running(void);
+extern unsigned interp_pc(void);
+extern uint32_t prof_icall_addr[64];
+extern unsigned long prof_icall_n[64];
+
+/* memset, memcmp and memcpy are wrapped (the Makefile's --wrap): calls and bytes for each place they're called from,
+   while sampling ([prof] lib lines) */
+#define LIB_SITES 128
+static struct { uint32_t ra; char what; unsigned long calls, bytes; } lib_site[LIB_SITES];
+
+static void lib_count(char what, void *ra, size_t n)
+{
+    unsigned i;
+    if (prof_state != 1) return;
+    for (i = 0; i < LIB_SITES; i++) {
+        if (!lib_site[i].ra) { lib_site[i].ra = (uint32_t)(uintptr_t)ra; lib_site[i].what = what; }
+        if (lib_site[i].ra == (uint32_t)(uintptr_t)ra) { lib_site[i].calls++; lib_site[i].bytes += n; return; }
+    }
+}
+
+void *__real_memset(void *d, int c, size_t n);
+void *__real_memcpy(void *d, const void *s, size_t n);
+int __real_memcmp(const void *a, const void *b, size_t n);
+void *__wrap_memset(void *d, int c, size_t n) { lib_count('s', __builtin_return_address(0), n); return __real_memset(d, c, n); }
+void *__wrap_memcpy(void *d, const void *s, size_t n) { lib_count('c', __builtin_return_address(0), n); return __real_memcpy(d, s, n); }
+int __wrap_memcmp(const void *a, const void *b, size_t n) { lib_count('m', __builtin_return_address(0), n); return __real_memcmp(a, b, n); }
+
+static void prof_irq(int ovfl)
+{
+    uint32_t pc;
+    (void)ovfl;
+    if (prof_state != 1) return;
+    pc = (uint32_t)C0_EPC() - 0x80000000u;
+    prof_total++;
+    if (pc < PROF_SPAN) prof_hits[pc >> PROF_SHIFT]++;
+    else prof_outside++;
+    if (interp_running()) {
+        uint32_t a = interp_pc();
+        prof_interp++;
+        if (a < 0x140000) prof_68k[a >> 5]++;
+    }
+}
+
+static void prof_tick(unsigned long now)
+{
+    static const unsigned at[] = { N64_PROF };
+    if (prof_state == 0 && now >= at[0] * 1000ul) {
+        prof_state = 1;
+        new_timer(TIMER_TICKS(500), TF_CONTINUOUS, prof_irq);
+    } else if (prof_state == 1 && now >= at[1] * 1000ul) {
+        unsigned n = PROF_SPAN >> PROF_SHIFT, i;
+        unsigned long least, rest = 0;
+        prof_state = 2;
+        least = prof_total / 4000 + 1;      /* the pieces with 0.025% of the samples or more; the rest summed */
+        fprintf(stderr, "[prof] samples %lu outside %lu\n", prof_total, prof_outside);
+        for (i = 0; i < n; i++) {
+            if (!prof_hits[i]) continue;
+            if (prof_hits[i] < least) { rest += prof_hits[i]; continue; }
+            fprintf(stderr, "[prof] %08lx %lu\n", (unsigned long)(0x80000000u + (i << PROF_SHIFT)),
+                    (unsigned long)prof_hits[i]);
+        }
+        for (i = 0; i < LIB_SITES && lib_site[i].ra; i++)
+            if (lib_site[i].bytes >= 65536)
+                fprintf(stderr, "[prof] lib %c from %08lx %lu calls %lu bytes\n", lib_site[i].what,
+                        (unsigned long)lib_site[i].ra, lib_site[i].calls, lib_site[i].bytes);
+        fprintf(stderr, "[prof] interpreter %lu\n", prof_interp);
+        for (i = 0; i < 0x140000 >> 5; i++)
+            if (prof_68k[i] >= least) fprintf(stderr, "[prof68] %06lx %lu\n", (unsigned long)(i << 5), (unsigned long)prof_68k[i]);
+        for (i = 0; i < 64 && prof_icall_addr[i]; i++)
+            fprintf(stderr, "[prof] call %06lx %lu\n", (unsigned long)prof_icall_addr[i], prof_icall_n[i]);
+        fprintf(stderr, "[prof] rest %lu\n[prof] end\n", rest);
+    }
+}
+#else
+#define prof_tick(now) ((void)0)
+#endif
+
 void window_init(void)
 {
     settings_load();                 /* no options file in a cartridge: the defaults */
+    if (warm_start) settings.skip_philips = 1;
     audio_init();
     audio_set_volume(settings.volume);
     new_timer(TIMER_TICKS(5000), TF_CONTINUOUS, tick_irq);   /* 200 ticks a second */
@@ -165,18 +296,57 @@ void window_tick(void)
     }
     if (now < next_input) return;
     next_input = now + 20;
+#ifdef N64_POKE
+    {   /* Test ROMs (make N64_POKE='ms:addr=value;...', hex addr/value): at each time, write a 16-bit word, as
+           HM_POKE on the PC. 2057a=0 (open doors) with 2087e=0 (Bowser's phase) wins a stage. */
+        static int n = -1;
+        static long at[8];
+        static unsigned addr[8], val[8];
+        int i;
+        if (n < 0) {
+            const char *s = N64_POKE;
+            int used;
+            for (n = 0; n < 8 && sscanf(s, "%ld:%x=%x%n", &at[n], &addr[n], &val[n], &used) == 3; n++) {
+                s += used;
+                if (*s == ';') s++;
+            }
+        }
+        for (i = 0; i < n; i++)
+            if (at[i] >= 0 && (long)now >= at[i]) {
+                wr16(addr[i], val[i]);
+                fprintf(stderr, "  [poke] %06x = %04x at %lu ms\n", addr[i], val[i], now);
+                at[i] = -1;
+            }
+    }
+#endif
+    prof_tick(now);
     refresh_count++;
     read_input();
     if (now >= next_report) {       /* the speed, in the emulator's log (ISViewer) */
         extern volatile unsigned long audio_frames_out, audio_frames_sound, audio_dry;
         extern unsigned long discpak_inflate_us, discpak_expand_us, discpak_expanded, discpak_chunks;
+        extern unsigned frame_syncs, n64_mario_calls;
+        extern unsigned long xa_clipped, mix_clipped, map_fx_sectors;
+#ifdef N64_CHECK
+        {   /* the game writing past the CD-i memory the N64 keeps (into the spare part of RAM[]) */
+            uint32_t a;
+            for (a = RAM_SIZE; a <= RAM_MASK && !RAM[a]; a++) ;
+            if (a <= RAM_MASK) fprintf(stderr, "  [check] written past the CD-i memory: %06lx\n", (unsigned long)a);
+        }
+#endif
+        static unsigned last_syncs, last_mario;
         fprintf(stderr, "  [n64] %lu s: %lu pictures, %lu ms each (worst %lu, longest gap %lu), %lu polls, %lu audio "
                 "sectors; disc %lu chunks: inflate %lu ms, music %lu sectors %lu ms; audio out %lu frames, %lu with "
-                "sound, ran dry %lu times\n", now / 1000, pictures, pictures ? draw_ms / pictures : 0, max_took,
+                "sound, ran dry %lu times, clipped %lu decoding %lu mixing, %lu with effects; game frames %u, mario() %u; waiting %lu%%\n",
+                now / 1000, pictures, pictures ? draw_ms / pictures : 0, max_took,
                 max_gap, polls, audio_sector_count(), discpak_chunks, discpak_inflate_us / 1000, discpak_expanded,
-                discpak_expand_us / 1000, audio_frames_out, audio_frames_sound, audio_dry);
+                discpak_expand_us / 1000, audio_frames_out, audio_frames_sound, audio_dry, xa_clipped, mix_clipped, map_fx_sectors, frame_syncs - last_syncs,
+                n64_mario_calls - last_mario, idle_us / 50000);
+        idle_us = 0;
+        last_syncs = frame_syncs;
+        last_mario = n64_mario_calls;
         discpak_inflate_us = discpak_expand_us = discpak_expanded = discpak_chunks = 0;
-        audio_frames_out = audio_frames_sound = audio_dry = 0;
+        audio_frames_out = audio_frames_sound = audio_dry = xa_clipped = mix_clipped = map_fx_sectors = 0;
         next_report = now + 5000;
         pictures = draw_ms = polls = max_took = max_gap = 0;
     }
@@ -188,7 +358,9 @@ unsigned long window_refresh_count(void) { return refresh_count; }
 
 void window_sleep(int ms)
 {
+    uint64_t t = get_ticks();
     wait_ms((unsigned long)ms);
+    idle_us += (unsigned long)TICKS_TO_US(get_ticks() - t);
 }
 
 void window_set_pointer(int x, int y)
@@ -255,9 +427,28 @@ int main(void)
     dfs_init(DFS_DEFAULT_LOCATION);
     timer_init();
     joypad_init();
+    /* After RESET, or when the game has ended (restart_cartridge), the libdragon dragon and the Philips logo are
+       left out: the game is back sooner. Test ROMs with an input script leave the dragon out too, so that their
+       times stay as they were. */
+    warm_start = sys_reset_type() == RESET_WARM;
+#ifndef N64_INPUT
+    if (!warm_start) {
+        extern void intro_n64_play(void);
+        intro_n64_play();
+    }
+#endif
     display_n64_init();
     eeprom_kind = eeprom_present();
     nvr_load();
+#ifdef N64_SAVE
+    {   /* test ROMs (make N64_SAVE=080f): the EEPROM's saves replaced by one in slot 1, "TST" at that hotel/stage */
+        memset(disc_nvr, 0, 62);
+        memcpy(disc_nvr + 0x24, "TST", 3);
+        disc_nvr[0x34] = (unsigned char)(N64_SAVE >> 8);
+        disc_nvr[0x35] = (unsigned char)N64_SAVE;
+        disc_nvr_size = 62;
+    }
+#endif
     disc_nvr_changed = nvr_save;
     fprintf(stderr, "Hotel Mario N64 port: %s, EEPROM %s\n", is_memory_expanded() ? "8 MB" : "4 MB",
             eeprom_kind == EEPROM_16K ? "16K" : eeprom_kind == EEPROM_4K ? "4K" : "none");

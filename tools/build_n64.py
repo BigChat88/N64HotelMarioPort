@@ -33,6 +33,50 @@ def newer(target, *sources):
     return not os.path.exists(target) or os.path.getmtime(target) < max(os.path.getmtime(s) for s in sources)
 
 
+def intro_image(png, out):
+    """assets/intro/*.png (8-bit grayscale, not interlaced) -> width, height, stride (big-endian u16) + I8 rows padded
+    to 8 bytes, as the RDP loads them (port/n64/intro_n64.c). Decoded here so that no image tool is needed."""
+    import struct
+    import zlib
+    data = open(png, "rb").read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        sys.exit(f"{png}: not a PNG")
+    at, idat = 8, b""
+    while at < len(data):
+        n, kind = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            if depth != 8 or colour != 0 or interlace:
+                sys.exit(f"{png}: must be 8-bit grayscale, not interlaced")
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + n
+    raw = zlib.decompress(idat)
+    stride = (w + 7) & ~7
+    rows, prev = [], bytearray(w)
+    for y in range(h):
+        f, line = raw[y * (w + 1)], bytearray(raw[y * (w + 1) + 1:(y + 1) * (w + 1)])
+        for x in range(w):
+            a = line[x - 1] if x else 0
+            b = prev[x]
+            c = prev[x - 1] if x else 0
+            if f == 1:
+                line[x] = (line[x] + a) & 255
+            elif f == 2:
+                line[x] = (line[x] + b) & 255
+            elif f == 3:
+                line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(bytes(line) + bytes(stride - w))
+        prev = line
+    with open(out, "wb") as o:
+        o.write(struct.pack(">HHH", w, h, stride) + b"".join(rows))
+
+
 def pack(conv=None):
     """build/eu/fs -> build/n64/fs. conv: a ready rtzconv (a Release's sdk/), else it is compiled with CC"""
     if not os.path.exists(os.path.join(FS_IN, "cdi_hotel")):
@@ -59,6 +103,10 @@ def pack(conv=None):
                                check=True)
         elif newer(os.path.join(FS_OUT, name), f):
             shutil.copy(f, FS_OUT)
+    for png in sorted(glob.glob(os.path.join(ROOT, "assets", "intro", "*.png"))):
+        out = os.path.join(FS_OUT, os.path.basename(png)[:-4] + ".i8")
+        if newer(out, png, os.path.abspath(__file__)):
+            intro_image(png, out)
     total = sum(os.path.getsize(f) for f in glob.glob(os.path.join(FS_OUT, "*")))
     print(f"cartridge files: {total / (1 << 20):.1f} MB in build/n64/fs")
 

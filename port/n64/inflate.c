@@ -2,13 +2,20 @@
  * inflate.c - a small decoder for raw deflate streams (RFC 1951), for the chunks tools/n64/pack.py writes.
  * One call decodes a whole chunk from memory to memory, so there is no window to keep between calls.
  * Plain C, no library calls: it builds for the N64 and for tests on the PC alike.
+ *
+ * The stages stream video and sound that hardly compress, so most of a chunk is literals: the main loop keeps the
+ * input bits in a 64-bit word in registers, fills it a byte at a time only when a whole symbol (with its extra bits
+ * and a distance) might not fit any more, and looks codes of up to 10 bits up in one step. (Reading bit by bit
+ * through function calls, a chunk took 9 ms on the N64, long enough to make the stages miss a frame.)
  */
 #include <stdint.h>
 #include <string.h>
 
 #include "inflate.h"
 
-#define FAST_BITS 9
+#define FAST_BITS 10
+#define FAST_MASK ((1u << FAST_BITS) - 1)
+#define MAX_OVER 8                  /* zero bytes read past the end: more than the lookahead means damaged data */
 
 typedef struct {
     uint16_t count[16];         /* codes of each length */
@@ -18,26 +25,27 @@ typedef struct {
 
 typedef struct {
     const uint8_t *in, *in_end;
-    uint32_t bits;
+    uint64_t bits;              /* input bits, the next one lowest */
     int nbits;
+    int over;                   /* zero bytes put in the bits past the end of the input */
     uint8_t *out, *out_start, *out_end;
 } State;
 
-static int need(State *s, int n)
-{
-    while (s->nbits < n) {
-        if (s->in >= s->in_end) return 0;
-        s->bits |= (uint32_t)*s->in++ << s->nbits;
-        s->nbits += 8;
+/* Up to 57 bits or more in the word; past the end of the input, zeros (counted: they must never be used) */
+#define REFILL(in, in_end, bits, nbits, over)                                         \
+    while ((nbits) <= 56) {                                                           \
+        if ((in) < (in_end)) (bits) |= (uint64_t)*(in)++ << (nbits);                  \
+        else (over)++;                                                                \
+        (nbits) += 8;                                                                 \
     }
-    return 1;
-}
 
 static int getbits(State *s, int n)
 {
     int v;
-    if (!n) return 0;
-    if (!need(s, n)) return -1;
+    if (s->nbits < n) {
+        REFILL(s->in, s->in_end, s->bits, s->nbits, s->over);
+        if (s->over > MAX_OVER) return -1;
+    }
     v = (int)(s->bits & ((1u << n) - 1));
     s->bits >>= n;
     s->nbits -= n;
@@ -74,25 +82,16 @@ static int build(Huff *h, const uint8_t *lengths, int n)
     return 0;
 }
 
-/* Canonical codes are read one bit at a time, most significant first */
-static int decode(State *s, const Huff *h)
+/* A code longer than FAST_BITS (or none): canonical codes, one bit at a time, most significant first. The word
+   holds 15 bits or more. */
+static int decode_slow(const Huff *h, uint64_t *bits, int *nbits)
 {
     int code = 0, first = 0, index = 0, len;
-    uint16_t e;
-    while (s->nbits < FAST_BITS && s->in < s->in_end) {   /* near the end there may be fewer: missing bits read 0 */
-        s->bits |= (uint32_t)*s->in++ << s->nbits;
-        s->nbits += 8;
-    }
-    e = h->fast[s->bits & ((1u << FAST_BITS) - 1)];
-    if (e && (e & 15) <= s->nbits) {
-        s->bits >>= e & 15;
-        s->nbits -= e & 15;
-        return e >> 4;
-    }
     for (len = 1; len < 16; len++) {
-        int b = getbits(s, 1), count;
-        if (b < 0) return -1;
-        code |= b;
+        int count;
+        code |= (int)(*bits & 1);
+        *bits >>= 1;
+        (*nbits)--;
         count = h->count[len];
         if (code - count < first) return h->symbol[index + (code - first)];
         index += count;
@@ -103,6 +102,29 @@ static int decode(State *s, const Huff *h)
     return -1;
 }
 
+#define DECODE(h, bits, nbits, sym)                                                   \
+    do {                                                                              \
+        uint32_t e_ = (h)->fast[(uint32_t)(bits) & FAST_MASK];                        \
+        if (e_) {                                                                     \
+            (bits) >>= e_ & 15;                                                       \
+            (nbits) -= (int)(e_ & 15);                                                \
+            (sym) = (int)(e_ >> 4);                                                   \
+        } else {                                                                      \
+            (sym) = decode_slow((h), &(bits), &(nbits));                              \
+        }                                                                             \
+    } while (0)
+
+static int decode(State *s, const Huff *h)
+{
+    int sym;
+    if (s->nbits < 15) {
+        REFILL(s->in, s->in_end, s->bits, s->nbits, s->over);
+        if (s->over > MAX_OVER) return -1;
+    }
+    DECODE(h, s->bits, s->nbits, sym);
+    return sym;
+}
+
 static const uint16_t LBASE[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
                                     115, 131, 163, 195, 227, 258 };
 static const uint8_t LEXTRA[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
@@ -111,27 +133,51 @@ static const uint16_t DBASE[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65,
 static const uint8_t DEXTRA[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
                                     13, 13 };
 
+/* The symbols of one block, until its end code. The state is kept in locals (registers) and put back at the end. */
 static int codes(State *s, const Huff *lit, const Huff *dist)
 {
+    const uint8_t *in = s->in, *in_end = s->in_end;
+    uint64_t bits = s->bits;
+    int nbits = s->nbits, over = s->over, ok = 0;
+    uint8_t *out = s->out, *const out_start = s->out_start, *const out_end = s->out_end;
     for (;;) {
-        int sym = decode(s, lit);
-        if (sym < 0) return -1;
+        int sym, len, d, e;
+        /* a literal/length code (15), its extra bits (5), a distance code (15) and its extra bits (13): 48 */
+        if (nbits < 48) {
+            REFILL(in, in_end, bits, nbits, over);
+            if (over > MAX_OVER) break;
+        }
+        DECODE(lit, bits, nbits, sym);
         if (sym < 256) {
-            if (s->out >= s->out_end) return -1;
-            *s->out++ = (uint8_t)sym;
-        } else if (sym == 256) {
-            return 0;
-        } else {
-            int len, d, e;
-            sym -= 257;
-            if (sym >= 29 || (e = getbits(s, LEXTRA[sym])) < 0) return -1;
-            len = LBASE[sym] + e;
-            if ((sym = decode(s, dist)) < 0 || sym >= 30 || (e = getbits(s, DEXTRA[sym])) < 0) return -1;
-            d = DBASE[sym] + e;
-            if (d > s->out - s->out_start || len > s->out_end - s->out) return -1;
-            while (len--) { *s->out = s->out[-d]; s->out++; }
+            if (sym < 0 || out >= out_end) break;
+            *out++ = (uint8_t)sym;
+            continue;
+        }
+        if (sym == 256) { ok = 1; break; }
+        sym -= 257;
+        if (sym >= 29) break;
+        e = LEXTRA[sym];
+        len = LBASE[sym] + (int)((uint32_t)bits & ((1u << e) - 1));
+        bits >>= e;
+        nbits -= e;
+        DECODE(dist, bits, nbits, sym);
+        if (sym < 0 || sym >= 30) break;
+        e = DEXTRA[sym];
+        d = DBASE[sym] + (int)((uint32_t)bits & ((1u << e) - 1));
+        bits >>= e;
+        nbits -= e;
+        if (d > out - out_start || len > out_end - out) break;
+        {
+            const uint8_t *from = out - d;
+            while (len--) *out++ = *from++;
         }
     }
+    s->in = in;
+    s->bits = bits;
+    s->nbits = nbits;
+    s->over = over;
+    s->out = out;
+    return ok ? 0 : -1;
 }
 
 static int fixed(State *s)
@@ -156,7 +202,7 @@ static int fixed(State *s)
 static int dynamic(State *s)
 {
     static const uint8_t ORDER[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
-    Huff lit, dist, lencode;
+    static Huff lit, dist, lencode;     /* 2 KB each: off the stack */
     uint8_t lengths[320];
     int nlen = getbits(s, 5), ndist = getbits(s, 5), ncode = getbits(s, 4), i;
     if (nlen < 0 || ndist < 0 || ncode < 0) return -1;
@@ -204,6 +250,7 @@ long inflate_raw(const void *in, unsigned long in_size, void *out, unsigned long
     s.in_end = s.in + in_size;
     s.bits = 0;
     s.nbits = 0;
+    s.over = 0;
     s.out = s.out_start = out;
     s.out_end = s.out + out_size;
     do {
@@ -211,10 +258,17 @@ long inflate_raw(const void *in, unsigned long in_size, void *out, unsigned long
         if ((last = getbits(&s, 1)) < 0 || (type = getbits(&s, 2)) < 0) return -1;
         if (type == 0) {
             unsigned len;
-            /* stored: skip to the byte boundary. decode() reads ahead, so whole bytes it took go back first. */
-            s.in -= s.nbits >> 3;
+            int back;
+            /* stored: skip to the byte boundary; the whole bytes still in the word go back to the input (not
+               the zeros put in past its end) */
+            s.bits >>= s.nbits & 7;
+            s.nbits -= s.nbits & 7;
+            back = s.nbits / 8 - s.over;
+            if (back < 0) return -1;
+            s.in -= back;
             s.bits = 0;
             s.nbits = 0;
+            s.over = 0;
             if (s.in_end - s.in < 4) return -1;
             len = (unsigned)(s.in[0] | s.in[1] << 8);
             s.in += 4;
@@ -232,5 +286,6 @@ long inflate_raw(const void *in, unsigned long in_size, void *out, unsigned long
         }
         if (err) return -1;
     } while (!last);
+    if (s.nbits < s.over * 8) return -1;    /* the last symbols used bits past the end of the input */
     return (long)(s.out - s.out_start);
 }

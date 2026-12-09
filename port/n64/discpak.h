@@ -22,6 +22,12 @@ size_t disc_fwrite(const void *data, size_t size, size_t count, FILE *f);
 void disc_sector_ready(unsigned char *sector);
 #define DISC_SECTOR_READY(s) disc_sector_ready(s)
 
+/* A music sector's own samples go with it (audio_n64.c, xa_codec.h's xa_compact_music): disc_sector_ready attaches
+   them to the sector it expanded, and cdrtos.c tells where it copied that sector in the CD-i memory */
+void audio_music_attach(const unsigned char *sector, const short *music);
+void audio_music_copied(const unsigned char *from, const unsigned char *to);
+#define DISC_SECTOR_COPIED(from, to) audio_music_copied(from, to)
+
 /* The NVRAM (saved games and high scores): a block of memory; n64 code stores it in the cartridge's EEPROM */
 #define NVR_SIZE 8192
 extern unsigned char disc_nvr[NVR_SIZE];

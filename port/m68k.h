@@ -24,7 +24,8 @@ extern Cpu cpu;
 #ifdef GEKKO
 extern uint8_t *RAM;              /* Wii / GameCube: placed by port/ogc (the Wii's MEM2), not in the program image */
 #else
-extern uint8_t RAM[RAM_SIZE];
+#define RAM_PAD 4
+extern uint8_t RAM[RAM_MASK + 1 + RAM_PAD];   /* RAM_SIZE bytes used; the rest catches masked addresses past them */
 #endif
 
 #define D(n) cpu.d[n]
@@ -35,8 +36,29 @@ extern uint8_t RAM[RAM_SIZE];
 
 /* ---- memory (big-endian) ---- */
 static inline uint32_t rd8(uint32_t a)  { return RAM[a & RAM_MASK]; }
+#if defined(N64) && !defined(HM_MEMWATCH)
+/* The N64 is big-endian like the 68000: a word or a long is one load instead of two or four byte loads. The 68000
+   only reads words and longs at even addresses (anything else is an address error), so the odd case is the rare one;
+   a long at an address that is 2 past a multiple of 4 is read with lwl/lwr. The last address's long runs into
+   RAM_PAD instead of wrapping round to 0 (past RAM_SIZE, where nothing lives). */
+typedef struct __attribute__((packed)) { uint32_t v; } HmU32;
+static inline uint32_t rd16(uint32_t a)
+{
+    a &= RAM_MASK;
+    if (__builtin_expect(a & 1, 0)) return (uint32_t)RAM[a] << 8 | RAM[(a + 1) & RAM_MASK];
+    return *(const uint16_t *)(RAM + a);
+}
+static inline uint32_t rd32(uint32_t a)
+{
+    a &= RAM_MASK;
+    if (__builtin_expect(a & 1, 0)) return rd16(a) << 16 | rd16(a + 2);
+    return ((const HmU32 *)(RAM + a))->v;
+}
+#define HM_FAST_MEMORY 1
+#else
 static inline uint32_t rd16(uint32_t a) { return (rd8(a) << 8) | rd8(a + 1); }
 static inline uint32_t rd32(uint32_t a) { return (rd16(a) << 16) | rd16(a + 2); }
+#endif
 #ifdef HM_MEMWATCH                 /* debug builds only: report writes into a watched range (HM_MEMWATCH=lo,len) */
 void memwatch_hit(uint32_t a, uint32_t v);
 void memwatch_store(uint32_t a, uint32_t v);
@@ -72,8 +94,31 @@ static inline void RAM_TOUCHED(uint32_t a, uint32_t n)
 #else
 #define RAM_TOUCHED(a, n) ((void)0)
 #endif
+#ifdef HM_FAST_MEMORY
+#ifdef RAM_DIRTY_SHIFT
+#define RAM_MARK(a) (ram_dirty[(a) >> RAM_DIRTY_SHIFT] = 1)
+#else
+#define RAM_MARK(a) ((void)0)
+#endif
+static inline void wr16(uint32_t a, uint32_t v)
+{
+    a &= RAM_MASK;
+    if (__builtin_expect(a & 1, 0)) { wr8(a, v >> 8); wr8(a + 1, v); return; }
+    *(uint16_t *)(RAM + a) = (uint16_t)v;
+    RAM_MARK(a);                    /* an even word never spans two pages */
+}
+static inline void wr32(uint32_t a, uint32_t v)
+{
+    a &= RAM_MASK;
+    if (__builtin_expect(a & 1, 0)) { wr8(a, v >> 24); wr8(a + 1, v >> 16); wr8(a + 2, v >> 8); wr8(a + 3, v); return; }
+    ((HmU32 *)(RAM + a))->v = v;
+    RAM_MARK(a);
+    RAM_MARK((a + 3) & RAM_MASK);
+}
+#else
 static inline void wr16(uint32_t a, uint32_t v) { wr8(a, v >> 8); wr8(a + 1, v); }
 static inline void wr32(uint32_t a, uint32_t v) { wr16(a, v >> 16); wr16(a + 2, v); }
+#endif
 static inline uint32_t rdsz(uint32_t a, int sz) { return sz == 1 ? rd8(a) : sz == 2 ? rd16(a) : rd32(a); }
 static inline void wrsz(uint32_t a, uint32_t v, int sz) { if (sz == 1) wr8(a, v); else if (sz == 2) wr16(a, v); else wr32(a, v); }
 

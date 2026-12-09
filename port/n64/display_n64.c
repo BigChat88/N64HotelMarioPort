@@ -19,6 +19,7 @@
  * When the tables change the set-up partway down the picture, the lines from there on get a segment of their own.
  */
 #include "n64_libdragon.h"
+#include <malloc.h>
 
 #include "../display.c"
 
@@ -48,11 +49,11 @@ static Seg segs[MAX_SEG] __attribute__((aligned(16)));
 static Seg cand __attribute__((aligned(16)));
 static uint8_t kind[2][SHOW_H];
 static int8_t seg_of[SHOW_H];
+static uint8_t row_new[2][SHOW_H];  /* the row's line was decoded again for this picture: written back for the RDP */
 static int nseg;
 static int messages;                /* START + Z: the status line */
 static char stop_text[64];
 static unsigned long fps_from, fps_frames, fps_shown;
-static uint64_t prof_lct, prof_tlut, prof_index, prof_colour, prof_rl;   /* walk_field's parts, in ticks */
 
 /* A picture starts with a fill of the backdrop (black, mostly). libdragon hands back a frame buffer as soon as the
    flip lets it go, which can be while the VI is still showing it for the rest of that field: drawing into it then
@@ -214,8 +215,28 @@ static uint32_t index_line(int p, uint8_t *out)
             }
         return W / 2;
     }
-    if (out) memcpy(out, RAM + (a & RAM_MASK), W);
+    if (out) {
+        /* 64-bit unaligned loads (ldl/ldr), as the lines start at any address. Reading RDRAM is what costs (a
+           line took 40 us): the picture's cache lines are written whole, so they're made in the cache without
+           being read first (Create Dirty Exclusive; out is 16-byte aligned) */
+        typedef struct __attribute__((packed)) { uint64_t v; } U64;
+        const U64 *s = (const U64 *)(RAM + (a & RAM_MASK));
+        uint64_t *o = (uint64_t *)out;
+        for (x = 0; x < W / 8; x += 2) {
+            __asm__ volatile("cache 0x0D, 0(%0)" : : "r"(o + x) : "memory");
+            o[x] = s[x].v;
+            o[x + 1] = s[x + 1].v;
+        }
+    }
     return W;
+}
+
+/* Cache lines that are about to be written whole are made in the cache without reading them from RDRAM first
+   (Create Dirty Exclusive): p is 16-byte aligned, bytes a multiple of 16, and every byte gets written */
+static inline void fresh_lines(void *p, unsigned bytes)
+{
+    uint8_t *c = p, *e = c + bytes;
+    for (; c < e; c += 16) __asm__ volatile("cache 0x0D, 0(%0)" : : "r"(c) : "memory");
 }
 
 /* Index lines are decoded again only when their bytes may have changed: the memory's written pages are marked
@@ -239,7 +260,7 @@ static uint32_t index_line_kept(int p, int r)
                 if (ram_dirty[pg]) break;
             if (pg > hi >> RAM_DIRTY_SHIFT) {
 #ifdef N64_CHECK
-                static uint8_t tmp[W];
+                static uint8_t tmp[W] __attribute__((aligned(16)));
                 uint32_t u = index_line(p, tmp);
                 if (u != k->used || memcmp(tmp, idx[p][r], W)) {
                     extern unsigned long n64_check_bad, n64_check_info[4];
@@ -331,10 +352,14 @@ static int dyuv_line(int p, uint16_t *out)
 #define MAX_SPAN 24
 static uint16_t span[2][SHOW_H][MAX_SPAN][2];   /* [x0, x1) of the pixels shown */
 static uint8_t nspan[2][SHOW_H];
+static uint32_t span_sum[2][SHOW_H];             /* a row's spans in one number: a change makes the commands again */
+static int spans_changed;
 
 /* The deltas are undone four lanes at a time: a 64-bit word holds U, Y0, V and Y1 16 bits apart (room for the
-   carries, dropped by the mask), and two tables give each byte's deltas already in place, Y0's also added to Y1 */
+   carries, dropped by the mask), and two tables give each byte's deltas already in place, Y0's also added to Y1
+   (tables by nibble, four lookups a pair, were slower) */
 static uint64_t dq_a[256], dq_b[256];
+#define DQ_PAIR(s, b0, b1) ((s) + dq_a[b0] + dq_b[b1])
 
 /* The key's Y range for each U and V: R only depends on V, B on U; G on both, worked out as it goes */
 static struct {
@@ -391,6 +416,7 @@ static int yuv_line(int p, int r, uint16_t *out16)
             dq_b[b] = hi4 << 16 | lo4;
         }
     }
+    fresh_lines(out16, W * 2);      /* (a line that turns out to need dyuv_line is written whole there) */
     if (vs.dyuv_set[p]) {
         Y = (vs.dyuv_start[p] >> 16) & 255;
         U = (vs.dyuv_start[p] >> 8) & 255;
@@ -400,7 +426,7 @@ static int yuv_line(int p, int r, uint16_t *out16)
     if (!keyed) {
         for (x = 0; x < W; x += 2) {
             uint64_t t;
-            w = (s + dq_a[src[x]] + dq_b[src[x + 1]]) & M;
+            w = DQ_PAIR(s, src[x], src[x + 1]) & M;
             t = w | w >> 8;
             *out++ = (uint32_t)(t >> 16) & 0xFFFF0000u | ((uint32_t)t & 0xFFFF);
             s = (w & UV) | (w & 255) << 32 | (w & 255);
@@ -413,7 +439,7 @@ static int yuv_line(int p, int r, uint16_t *out16)
     for (x = 0; x < W; x += 2) {
         uint64_t t;
         int y0, y1, on;
-        w = (s + dq_a[src[x]] + dq_b[src[x + 1]]) & M;
+        w = DQ_PAIR(s, src[x], src[x + 1]) & M;
         t = w | w >> 8;
         *out++ = (uint32_t)(t >> 16) & 0xFFFF0000u | ((uint32_t)t & 0xFFFF);
         s = (w & UV) | (w & 255) << 32 | (w & 255);
@@ -488,8 +514,8 @@ static uint32_t colour_line(int p, int r)
     uint32_t lo = vs.line_addr[p] & RAM_MASK;
     int x, icf;
     if (!colour) {
-        colour = malloc(sizeof(uint16_t) * 2 * SHOW_H * W);
-        same_src = malloc(2 * SHOW_H * W);
+        colour = memalign(16, sizeof(uint16_t) * 2 * SHOW_H * W);
+        same_src = memalign(16, 2 * SHOW_H * W);
         if (!colour || !same_src) n64_exit(5);
     }
     k.addr = vs.line_addr[p];
@@ -538,6 +564,10 @@ static uint32_t colour_line(int p, int r)
     k.yuv = 0;
     if (vs.coding[p] == 5 && !plane_rl[p] && k.valid) {
         if ((x = yuv_line(p, r, colour[p][r])) >= 0) {
+            uint32_t sum = nspan[p][r];
+            int i;
+            for (i = 0; i < nspan[p][r]; i++) sum = sum * 31 + (span[p][r][i][0] << 16 | span[p][r][i][1]);
+            if (sum != span_sum[p][r]) { span_sum[p][r] = sum; spans_changed = 1; }
             n64_lines_yuv++;
             k.yuv = 1;
             kind[p][r] = K_YUV;
@@ -547,7 +577,13 @@ static uint32_t colour_line(int p, int r)
         if (x >= 0) {
             k.used = (uint32_t)x;
             *kept = k;
-            memcpy(same_src[p][r], RAM + lo, W);
+            {
+                typedef struct __attribute__((packed)) { uint64_t v; } U64;
+                const U64 *from = (const U64 *)(RAM + lo);
+                uint64_t *to = (uint64_t *)same_src[p][r];
+                fresh_lines(to, W);
+                for (x = 0; x < W / 8; x++) to[x] = from[x].v;
+            }
             same_ok[p][r] = 1;
             return k.used;
         }
@@ -561,17 +597,54 @@ static uint32_t colour_line(int p, int r)
     return k.used;
 }
 
+/* The memory the last walk read, a range for each plane, and whether walking again would give the same picture: the
+   tables the same (tables_gen), none of those bytes written, and the walk starting from the state it ended in (the
+   registers it doesn't set carry over from the field before). Then the picture is shown again as it is: the title
+   and the menus spent 4.5 ms a picture following tables that hadn't changed. */
+static uint32_t read_lo[2], read_hi[2];
+static unsigned long walk_gen;
+static int walk_again_same;
+unsigned long n64_walks_skipped;
+
+static inline void note_read(int p, uint32_t a, uint32_t n)
+{
+    if (!n || !a) return;
+    a &= RAM_MASK;
+    if (a < read_lo[p]) read_lo[p] = a;
+    if (a + n > read_hi[p]) read_hi[p] = a + n;
+}
+
+static int walk_needed(void)
+{
+    int p;
+    if (!walk_again_same || walk_gen != tables_gen) return 1;
+    for (p = 0; p < 2; p++) {
+        uint32_t pg;
+        if (read_hi[p] > RAM_MASK + 1) return 1;
+        for (pg = read_lo[p] >> RAM_DIRTY_SHIFT; read_lo[p] < read_hi[p] && pg <= (read_hi[p] - 1) >> RAM_DIRTY_SHIFT;
+             pg++)
+            if (ram_dirty[pg]) return 1;
+    }
+    return 0;
+}
+
 /* Follow the display tables through a whole field, as render_core does: index pictures, colour lines, segments */
 static void walk_field(void)
 {
     int y, c, p, dirty = 1;
+    const uint8_t *live[2];
+    static __typeof__(vs) start;
     src_ram = RAM;
     src_regions = regions;
     for (p = 0; p < 2; p++) {
         src_fct[p] = active_fct[p] >= 0 ? fct[active_fct[p]] : 0;
         src_lct[p] = active_lct[p] >= 0 ? (const uint32_t (*)[LCT_COLS])lct[active_lct[p]] : 0;
+        live[p] = active_lct[p] >= 0 ? lct_live[active_lct[p]] : 0;
     }
     vs.icf[0] = vs.icf[1] = 63;
+    start = vs;
+    read_lo[0] = read_lo[1] = ~0u;
+    read_hi[0] = read_hi[1] = 0;
     if (!t_ready) yuv_tables();
     run_fct(0);
     run_fct(1);
@@ -579,30 +652,31 @@ static void walk_field(void)
     nseg = 0;
     for (y = 0; y < H; y++) {
         int r = y - TOP_LINE, shown = y >= TOP_LINE && y < END_LINE;
-        uint64_t t0 = get_ticks(), t1;
         for (p = 0; p < 2; p++) {
             uint32_t before = vs.line_addr[p];
-            if (src_lct[p] && y < LCT_LINES)
+            if (src_lct[p] && y < LCT_LINES && live[p][y])
                 for (c = 0; c < LCT_COLS; c++) {
                     uint32_t v = src_lct[p][y][c];
                     if ((v >> 24) != 0x10) { instr(v, p); dirty = 1; }
                 }
             if (vs.line_addr[p] != before || y == 0) {
                 int was = plane_rl[p];
+                note_read(p, vs.line_addr[p], 2048);      /* what is_run_length may look at */
                 plane_rl[p] = is_run_length(vs.line_addr[p]);
                 plane_end[p] = plane_rl[p] ? region_end(vs.line_addr[p]) : 0;
                 if (plane_rl[p] != was) dirty = 1;
             }
         }
-        t1 = get_ticks();
-        prof_lct += t1 - t0;
         if (y == 0) { frame_start[0] = vs.line_addr[0]; frame_start[1] = vs.line_addr[1]; }
         if (!shown) {
-            for (p = 0; p < 2; p++) vs.line_addr[p] += index_line(p, 0);
+            for (p = 0; p < 2; p++) {
+                uint32_t n = index_line(p, 0);
+                note_read(p, vs.line_addr[p], n);
+                vs.line_addr[p] += n;
+            }
             continue;
         }
         if (dirty) {                        /* the set-up may have changed: a new segment if it did */
-            uint64_t tt = get_ticks();
             make_tlut(0, cand.tlut[0]);
             make_tlut(1, cand.tlut[1]);
             cand.order = vs.order & 1;
@@ -615,24 +689,26 @@ static void walk_field(void)
                 segs[nseg++] = cand;
             }
             dirty = 0;
-            prof_tlut += get_ticks() - tt;
         }
         seg_of[r] = (int8_t)(nseg - 1);
         for (p = 0; p < 2; p++) {
+            unsigned long decoded = n64_lines_decoded;
+            int was = kind[p][r];
             kind[p][r] = (uint8_t)line_kind(p);
-            uint64_t tl = get_ticks();
             /* The marks of written pages only cover the time since the last picture: a row that took the other
-               way in this one can't trust what the first way kept for it any more */
+               way in this one can't trust what the first way kept for it any more (each key is cleared when its
+               row changes way, not on every picture: a store into each row's key missed the cache) */
+            uint32_t n;
             if (kind[p][r] == K_COLOUR) {
-                idx_key[p][r].mode = 0;
-                vs.line_addr[p] += colour_line(p, r);
-                prof_colour += get_ticks() - tl;
+                if (was == K_INDEX || was == K_EMPTY) idx_key[p][r].mode = 0;
+                n = colour_line(p, r);
             } else {
-                int rl = plane_rl[p];
-                colour_key[p][r].valid = 0;
-                vs.line_addr[p] += index_line_kept(p, r);
-                *(rl ? &prof_rl : &prof_index) += get_ticks() - tl;
+                if (was == K_COLOUR || was == K_YUV) colour_key[p][r].valid = 0;
+                n = index_line_kept(p, r);
             }
+            note_read(p, vs.line_addr[p], n);
+            vs.line_addr[p] += n;
+            row_new[p][r] = n64_lines_decoded != decoded;
         }
     }
 #ifdef N64_CHECK
@@ -647,6 +723,14 @@ static void walk_field(void)
     }
 #endif
     memset(ram_dirty, 0, sizeof ram_dirty);
+    {
+        int icf0 = vs.icf[0], icf1 = vs.icf[1];
+        vs.icf[0] = vs.icf[1] = 63;
+        walk_again_same = !memcmp(&start, &vs, sizeof vs);
+        vs.icf[0] = icf0;
+        vs.icf[1] = icf1;
+    }
+    walk_gen = tables_gen;
 }
 
 static void blit_rows(const void *base, tex_format_t fmt, int bpp, int r0, int r1)
@@ -727,13 +811,24 @@ static void draw_plane(int p, const Seg *s, int r0, int r1, int add)
     }
 }
 
-static void draw_field(surface_t *fb)
+/* The RDP's commands for a picture only depend on its shape: the segments' settings, which segment and kind each
+   row is. The lines and the TLUTs are read from memory when the commands run. In a stage the shape stays the same
+   picture after picture, so the commands are recorded once in a block and run again (building them took the CPU
+   1.5 ms a picture; 9 ms in the title, a DYUV picture). The spans of the DYUV rows are part of the shape too, as a
+   sum per row (span_sum). */
+typedef struct {
+    int nseg;
+    uint32_t seg[MAX_SEG][5];
+    int8_t seg_of[SHOW_H];
+    uint8_t kind[2][SHOW_H];
+} Shape;
+static Shape shape_kept, shape_now;
+static rspq_block_t *shape_block;
+unsigned long n64_blocks_made;
+
+static void draw_commands(void)
 {
     int r = 0;
-    data_cache_hit_writeback(idx, sizeof idx);
-    if (colour) data_cache_hit_writeback(colour, sizeof(uint16_t) * 2 * SHOW_H * W);
-    data_cache_hit_writeback(segs, sizeof(Seg) * (size_t)(nseg ? nseg : 1));
-    rdpq_attach(fb, NULL);
     while (r < SHOW_H) {
         int r1 = r + 1, k;
         const Seg *s;
@@ -749,6 +844,51 @@ static void draw_field(surface_t *fb)
     }
 }
 
+/* What changed since the last picture goes out of the CPU's cache for the RDP to read: the rows decoded again and
+   the segments (their TLUTs) */
+static void write_back(void)
+{
+    int p, r;
+    for (p = 0; p < 2; p++)
+        for (r = 0; r < SHOW_H; r++) {
+            int e;
+            if (!row_new[p][r]) continue;
+            for (e = r + 1; e < SHOW_H && row_new[p][e]; e++) ;
+            data_cache_hit_writeback(idx[p][r], (unsigned long)(e - r) * W);
+            if (colour) data_cache_hit_writeback(colour[p][r], (unsigned long)(e - r) * W * 2);
+            r = e;
+        }
+    data_cache_hit_writeback(segs, sizeof(Seg) * (size_t)(nseg ? nseg : 1));
+}
+
+static void draw_field(surface_t *fb)
+{
+    int i;
+    write_back();
+    rdpq_attach(fb, NULL);
+    memset(&shape_now, 0, sizeof shape_now);
+    shape_now.nseg = nseg;
+    for (i = 0; i < nseg; i++) {
+        shape_now.seg[i][0] = segs[i].order;
+        shape_now.seg[i][1] = segs[i].backdrop;
+        shape_now.seg[i][2] = segs[i].mix;
+        shape_now.seg[i][3] = segs[i].icf[0];
+        shape_now.seg[i][4] = segs[i].icf[1];
+    }
+    memcpy(shape_now.seg_of, seg_of, sizeof seg_of);
+    memcpy(shape_now.kind, kind, sizeof kind);
+    if (!shape_block || spans_changed || memcmp(&shape_now, &shape_kept, sizeof shape_now)) {
+        spans_changed = 0;
+        if (shape_block) rspq_block_free(shape_block);   /* the RSP is done with it: rspq_wait before the walk */
+        rspq_block_begin();
+        draw_commands();
+        shape_block = rspq_block_end();
+        shape_kept = shape_now;
+        n64_blocks_made++;
+    }
+    rspq_block_run(shape_block);
+}
+
 #ifdef N64_SHOTS
 /* Test ROMs (make N64_SHOTS='20,40'): the picture shown at those seconds, written to the log for
    tools/n64/log_shots.py, compactly because ares prints the log slowly:
@@ -762,7 +902,7 @@ static char *put64(char *o, unsigned v, int digits)
     return o;
 }
 
-static int shot_maybe(surface_t *s, unsigned long now)   /* 1: taken, and the picture shown */
+int shot_maybe(surface_t *s, unsigned long now)   /* 1: taken, and the picture shown (also intro_n64.c) */
 {
     static const unsigned at[] = { N64_SHOTS };
     static unsigned next;
@@ -833,15 +973,27 @@ int display_present(void)
     unsigned long now = (unsigned long)port_clock();
     rspq_wait();                    /* the last picture's drawing has finished with the buffers */
     if (!(s = display_try_get())) return 0;
-    uint64_t p0[5] = { prof_lct, prof_tlut, prof_index, prof_rl, prof_colour };
     unsigned long d0 = n64_lines_decoded, y0 = n64_lines_yuv, s0 = n64_lines_same;
     a = get_ticks();
-    walk_field();
+    if (walk_needed()) {
+        walk_field();
+    } else {                        /* the same picture: nothing to decode, nothing new to write back */
+#ifdef N64_CHECK
+        int pp, rr, n = 0;
+        walk_field();
+        for (pp = 0; pp < 2; pp++)      /* (an empty row counts as decoded every time: it reads nothing) */
+            for (rr = 0; rr < SHOW_H; rr++) n += row_new[pp][rr] && kind[pp][rr] != K_EMPTY;
+        if (n)
+            fprintf(stderr, "  [check] a picture taken as the same decoded %d lines, at %lu ms\n", n,
+                    (unsigned long)port_clock());
+#endif
+        memset(row_new, 0, sizeof row_new);
+        n64_walks_skipped++;
+    }
     b = get_ticks();
     if (TICKS_TO_US(b - a) > 50000)          /* a slow picture (a new video frame): what in it, in the log */
-        fprintf(stderr, "  [n64] slow picture %lu ms: tables %lu, colour %lu ms; %lu lines decoded (%lu YUV), %lu the "
-                "same\n", (unsigned long)TICKS_TO_US(b - a) / 1000, (unsigned long)TICKS_TO_US(prof_lct - p0[0]) / 1000,
-                (unsigned long)TICKS_TO_US(prof_colour - p0[4]) / 1000, n64_lines_decoded - d0, n64_lines_yuv - y0,
+        fprintf(stderr, "  [n64] slow picture %lu ms: %lu lines decoded (%lu YUV), %lu the same\n",
+                (unsigned long)TICKS_TO_US(b - a) / 1000, n64_lines_decoded - d0, n64_lines_yuv - y0,
                 n64_lines_same - s0);
     wait_buffer_free(s);             /* after the walk: by now the field has usually moved on */
     draw_field(s);
@@ -870,14 +1022,12 @@ int display_present(void)
     }
 #endif
     if (++n == 50) {
-        fprintf(stderr, "  [n64] tables + lines %lu us (tables %lu, tlut %lu, clut %lu, rl %lu, colour %lu), RDP set-up %lu us "
-                "a picture, %d segments, lines %lu decoded %lu kept\n", t_walk / n, (unsigned long)TICKS_TO_US(prof_lct) / n,
-                (unsigned long)TICKS_TO_US(prof_tlut) / n, (unsigned long)TICKS_TO_US(prof_index) / n,
-                (unsigned long)TICKS_TO_US(prof_rl) / n, (unsigned long)TICKS_TO_US(prof_colour) / n, t_rdp / n, nseg,
-                n64_lines_decoded / n, n64_lines_kept / n);
-        n64_lines_decoded = n64_lines_kept = 0;
+        fprintf(stderr, "  [n64] tables + lines %lu us, RDP set-up %lu us a picture, %d segments, lines %lu decoded %lu "
+                "kept (%lu by their bytes), %lu shown again, %lu command blocks made\n", t_walk / n, t_rdp / n, nseg,
+                n64_lines_decoded / n, n64_lines_kept / n, n64_lines_same / n, n64_walks_skipped, n64_blocks_made);
+        n64_blocks_made = n64_walks_skipped = 0;
+        n64_lines_decoded = n64_lines_kept = n64_lines_same = 0;
         t_walk = t_rdp = n = 0;
-        prof_lct = prof_tlut = prof_index = prof_colour = prof_rl = 0;
     }
     fps_frames++;
     if (now - fps_from >= 1000) {

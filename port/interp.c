@@ -22,9 +22,11 @@ static int nest_depth;                     /* interpreted calls running inside a
 static unsigned hook_count;
 
 /* ---- Musashi memory interface: the same big-endian RAM the recompiled code uses ---- */
+#ifndef HM_MUSASHI_FAST_READS            /* the N64 reads inline (musashi_conf.h) */
 unsigned int m68k_read_memory_8(unsigned int a)  { return rd8(a); }
 unsigned int m68k_read_memory_16(unsigned int a) { return rd16(a); }
 unsigned int m68k_read_memory_32(unsigned int a) { return rd32(a); }
+#endif
 /* Nothing may write into cdi_hotel's own code (address 0 up to its size). An intermittent crash after the
    Philips logo program exits showed the code overwritten from 0x92 on: report the first such write. */
 static void code_write(unsigned int a, unsigned int v, int size)
@@ -381,9 +383,43 @@ void interp_warm_up(void)
     ready = 1;
 }
 
+/* The Fantasy Factory logo (in the streamed intro module) waits 1200 ticks, 12 s, or a button:
+       move.l #$4b0, d0 / add.l $54(a0), d0 / move.l d0, 4(a7)     the deadline: ticks + 1200
+   then reads the pointer until a button or the deadline. Twelve seconds of a still logo is long on a console that
+   boots in a moment (and longer where the emulator runs behind): it waits FF_WAIT_TICKS instead. A button still
+   skips it. The code is patched before it runs, each time the module arrives. The deadline is LOGO_WAIT_AT bytes
+   past the logo's entry point (0xD059E, deadline at 0xD07F6): one comparison per call. Searching for it on every
+   call into the interpreter took 2% of the CPU in the stages, whose screens call it 200 times a second. */
+#define FF_WAIT_TICKS 300
+#define LOGO_WAIT_AT 0x258
+static void patch_logo_wait(uint32_t addr)
+{
+    static const uint8_t pat[] = { 0x20, 0x3C, 0x00, 0x00, 0x04, 0xB0, 0xD0, 0xA8, 0x00, 0x54, 0x2F, 0x40, 0x00, 0x04 };
+    uint32_t a = addr + LOGO_WAIT_AT;
+    if (a + sizeof pat > RAM_SIZE || memcmp(RAM + a, pat, sizeof pat)) return;
+    wr16(a + 4, FF_WAIT_TICKS);
+    if (trace) fprintf(stderr, "  [interp] logo wait at %x: %d ticks\n", a, FF_WAIT_TICKS);
+}
+
+#ifdef N64_PROF
+/* profiling ROMs: where the interpreted calls go (window_n64.c logs them) */
+uint32_t prof_icall_addr[64];
+unsigned long prof_icall_n[64];
+int interp_running(void) { return running; }
+unsigned interp_pc(void) { return m68k_get_reg(NULL, M68K_REG_PC); }
+#endif
+
 /* Called like a jsr: the caller has NOT pushed a return address yet. */
 void interp_call(uint32_t addr)
 {
+#ifdef N64_PROF
+    {
+        int i;
+        for (i = 0; i < 64 && prof_icall_addr[i] && prof_icall_addr[i] != addr; i++) ;
+        if (i < 64) { prof_icall_addr[i] = addr; prof_icall_n[i]++; }
+    }
+#endif
+    if (addr < RAM_SIZE) patch_logo_wait(addr);
     if (!rd16(addr) && !rd16(addr + 2)) {
         /* Blank memory is never real code: a streamed module the game calls into hasn't arrived from the disc
            yet (a timing race seen right after the Philips logo program exits). Running it slid through the
