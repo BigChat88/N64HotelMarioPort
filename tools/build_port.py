@@ -24,7 +24,8 @@ def musashi_sources():
     if not os.path.exists(os.path.join(MUSASHI, "m68kcpu.c")):
         sys.exit("Musashi missing: git clone --depth 1 https://github.com/kstenerud/Musashi.git tools/ext/Musashi")
     if not os.path.exists(os.path.join(MUSASHI, "m68kops.c")):
-        mk = os.path.join(MUSASHI, "m68kmake.exe")
+        os.makedirs(OUT, exist_ok=True)
+        mk = os.path.join(OUT, "m68kmake.exe")  # in build/, not inside the submodule
         subprocess.run([GCC, "-O1", os.path.join(MUSASHI, "m68kmake.c"), "-o", mk], check=True)
         subprocess.run([mk, MUSASHI, os.path.join(MUSASHI, "m68k_in.c")], check=True)
     return [os.path.join(MUSASHI, f) for f in ("m68kcpu.c", "m68kops.c", "m68kdasm.c",
