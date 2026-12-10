@@ -128,7 +128,12 @@ int soundmap_setstt(uint32_t fn)
     if (fn == 0x3b && (sub == 2 || sub == 4)) {     /* sm_off (any map), sm_close */
         int k;
         for (k = 0; k < NMAPS; k++)
-            if (maps[k].used && (sub == 2 || k == i)) maps[k].playing = 0;
+            if (maps[k].used && (sub == 2 || k == i)) {
+                /* a sector still waiting to play is dropped with the rest: at a stage's end, the last stage
+                   sector played when the next sound was loaded into the map, a burst of noise after the tune */
+                maps[k].playing = 0;
+                maps[k].pending = 0;
+            }
         if (sub == 4 && i >= 0) maps[i].used = 0;
         audio_stop();
         if (trace) fprintf(stderr, "  [snd] sm_%s\n", sub == 2 ? "off" : "close");
@@ -189,7 +194,7 @@ void soundmap_before_fill(uint32_t buf)
 {
     int i;
     for (i = 0; i < NMAPS; i++)
-        if (maps[i].used && maps[i].pending && buf >= maps[i].data && buf < maps[i].data + maps[i].size) {
+        if (maps[i].used && maps[i].playing && maps[i].pending && buf >=maps[i].data && buf < maps[i].data + maps[i].size) {
             play_sector(i);
             maps[i].next = game_clock() + sector_time(maps[i].type);
         }
